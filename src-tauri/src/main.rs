@@ -8,6 +8,7 @@ mod ui;
 use crate::core::{
     fetch_latest_release, load_cached_update, AppConfig, ConfigManager, SettingsUpdate, UpdateInfo,
 };
+use crate::lyrics::{LyricsProvider, LyricsRequestManager, LyricsResult};
 use crate::media::{MediaSessionWorker, MediaUpdatePayload};
 use crate::ui::TaskbarManager;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -15,19 +16,51 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItemBuilder, ContextMenu, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
-    Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
 
 #[cfg(target_os = "windows")]
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
+static WINEVENT_HOOK: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
 static ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(true);
 #[cfg(target_os = "windows")]
 static TOPMOST_CHECK_PENDING: AtomicBool = AtomicBool::new(false);
+static APP_EXITING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\TaskbarLyricsSingleInstance")) }.ok()?;
+    let guard = SingleInstanceGuard(handle);
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return None;
+    }
+    Some(guard)
+}
 
 struct TrayMenuChecks {
     wrap: tauri::menu::CheckMenuItem<tauri::Wry>,
+    surrounding_lyrics: tauri::menu::CheckMenuItem<tauri::Wry>,
     always_on_top: tauri::menu::CheckMenuItem<tauri::Wry>,
     run_on_startup: tauri::menu::CheckMenuItem<tauri::Wry>,
 }
@@ -167,12 +200,32 @@ fn open_settings_window(app: &tauri::AppHandle, section: Option<&str>) {
 }
 
 #[tauri::command]
-async fn get_current_media() -> MediaUpdatePayload {
-    tokio::task::spawn_blocking(|| {
-        crate::media::gsmtc::get_current_track().unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default()
+fn get_current_media(
+    media_worker: tauri::State<'_, Arc<MediaSessionWorker>>,
+) -> MediaUpdatePayload {
+    media_worker.current_snapshot()
+}
+
+#[tauri::command]
+async fn fetch_lyrics(
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    isrc: Option<String>,
+    provider: tauri::State<'_, Arc<LyricsProvider>>,
+    request_manager: tauri::State<'_, Arc<LyricsRequestManager>>,
+) -> Result<Option<LyricsResult>, String> {
+    Ok(request_manager
+        .fetch_latest(
+            Arc::clone(&provider),
+            title,
+            artist,
+            album,
+            duration_ms,
+            isrc,
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -240,6 +293,11 @@ fn show_context_menu(
             .checked(cfg.wrap_long_lyrics)
             .build(&app)
             .map_err(|e| e.to_string())?;
+        let surrounding_item =
+            CheckMenuItemBuilder::with_id("surrounding_lyrics", "Show Next Lyric")
+                .checked(cfg.show_surrounding_lyrics)
+                .build(&app)
+                .map_err(|e| e.to_string())?;
         let aot_item = CheckMenuItemBuilder::with_id("always_on_top", "Always on top")
             .checked(cfg.always_on_top)
             .build(&app)
@@ -264,6 +322,7 @@ fn show_context_menu(
         let context_menu = menu_builder
             .item(&lock_item)
             .item(&wrap_item)
+            .item(&surrounding_item)
             .item(&aot_item)
             .item(&autostart_item)
             .separator()
@@ -369,43 +428,59 @@ fn reset_position(
 }
 
 #[tauri::command]
-fn clear_cache(app: tauri::AppHandle) -> Result<(), String> {
+fn clear_cache(
+    app: tauri::AppHandle,
+    provider: tauri::State<'_, Arc<LyricsProvider>>,
+    request_manager: tauri::State<'_, Arc<LyricsRequestManager>>,
+) -> Result<(), String> {
+    request_manager.cancel_all();
+    provider.clear_memory_cache();
     perform_cache_clear();
     let _ = app.emit("clear-cache", ());
     Ok(())
 }
 
-#[tauri::command]
-fn save_config(
-    new_config: AppConfig,
-    config_state: tauri::State<Arc<Mutex<AppConfig>>>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    ConfigManager::save(&new_config);
-    *config_state.lock().unwrap() = new_config.clone();
-
-    #[cfg(target_os = "windows")]
-    ALWAYS_ON_TOP.store(new_config.always_on_top, Ordering::Relaxed);
-
-    // Update window positioning / visibility
+fn reposition_overlay_window(app: &tauri::AppHandle, cfg: &AppConfig) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_always_on_top(new_config.always_on_top);
-
-        let bounds = TaskbarManager::widget_bounds(new_config.width, new_config.height);
-        let x = bounds.x + new_config.taskbar_offset_x;
-        let y = bounds.y + new_config.taskbar_offset_y;
+        let bounds = TaskbarManager::widget_bounds(cfg.width, cfg.height);
+        let x = bounds.x + cfg.taskbar_offset_x;
+        let y = bounds.y + cfg.taskbar_offset_y;
         let _ = window.set_position(PhysicalPosition::new(x, y));
-        let _ = window.set_size(LogicalSize::new(new_config.width as f64, new_config.height as f64));
+        let _ = window.set_size(PhysicalSize::new(
+            bounds.width.max(1) as u32,
+            bounds.height.max(1) as u32,
+        ));
+        let _ = window.set_always_on_top(cfg.always_on_top);
+        apply_win32_window_styles(&window, cfg.locked);
 
         #[cfg(target_os = "windows")]
         if let Ok(hwnd) = window.hwnd() {
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-            TaskbarManager::ensure_topmost(hwnd, new_config.always_on_top);
+            TaskbarManager::ensure_topmost(hwnd, cfg.always_on_top);
+        }
+    }
+}
+
+fn perform_graceful_exit(app: &tauri::AppHandle) {
+    APP_EXITING.store(true, Ordering::SeqCst);
+
+    if let Some(worker) = app.try_state::<Arc<MediaSessionWorker>>() {
+        worker.stop();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        TaskbarManager::stop_system_event_listener();
+        let hook_raw = WINEVENT_HOOK.swap(0, Ordering::AcqRel);
+        if hook_raw != 0 {
+            let hook = windows::Win32::UI::Accessibility::HWINEVENTHOOK(hook_raw as *mut _);
+            unsafe {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook);
+            }
         }
     }
 
-    Ok(())
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -434,23 +509,7 @@ fn apply_settings(
     #[cfg(target_os = "windows")]
     ALWAYS_ON_TOP.store(updated.always_on_top, Ordering::Relaxed);
 
-    if let Some(window) = app.get_webview_window("main") {
-        let bounds = TaskbarManager::widget_bounds(updated.width, updated.height);
-        let x = bounds.x + updated.taskbar_offset_x;
-        let y = bounds.y + updated.taskbar_offset_y;
-        let _ = window.set_position(PhysicalPosition::new(x, y));
-        let _ = window.set_size(LogicalSize::new(
-            updated.width as f64,
-            updated.height as f64,
-        ));
-        let _ = window.set_always_on_top(updated.always_on_top);
-
-        #[cfg(target_os = "windows")]
-        if let Ok(hwnd) = window.hwnd() {
-            let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-            TaskbarManager::ensure_topmost(hwnd, updated.always_on_top);
-        }
-    }
+    reposition_overlay_window(&app, &updated);
 
     sync_tray_menu_checks(&tray_menu_checks, &updated);
     let _ = app.emit("config-updated", updated.clone());
@@ -533,6 +592,10 @@ fn build_tray_menu(
     let wrap_item = CheckMenuItemBuilder::with_id("wrap", "Wrap Long Lyrics")
         .checked(config.wrap_long_lyrics)
         .build(app)?;
+    let surrounding_item =
+        CheckMenuItemBuilder::with_id("surrounding_lyrics", "Show Next Lyric")
+            .checked(config.show_surrounding_lyrics)
+            .build(app)?;
     let aot_item = CheckMenuItemBuilder::with_id("always_on_top", "Always on top")
         .checked(config.always_on_top)
         .build(app)?;
@@ -546,12 +609,14 @@ fn build_tray_menu(
 
     let checks = TrayMenuChecks {
         wrap: wrap_item.clone(),
+        surrounding_lyrics: surrounding_item.clone(),
         always_on_top: aot_item.clone(),
         run_on_startup: autostart_item.clone(),
     };
     let menu = menu_builder
         .item(&lock_item)
         .item(&wrap_item)
+        .item(&surrounding_item)
         .item(&aot_item)
         .item(&autostart_item)
         .separator()
@@ -590,6 +655,9 @@ fn sync_tray_menu_checks(
     if let Ok(checks) = tray_menu_checks.lock() {
         if let Some(checks) = checks.as_ref() {
             let _ = checks.wrap.set_checked(config.wrap_long_lyrics);
+            let _ = checks
+                .surrounding_lyrics
+                .set_checked(config.show_surrounding_lyrics);
             let _ = checks.always_on_top.set_checked(config.always_on_top);
             let _ = checks.run_on_startup.set_checked(config.run_on_startup);
         }
@@ -636,6 +704,11 @@ fn handle_menu_action(
             ConfigManager::save(&cfg);
             let _ = app.emit("config-updated", cfg.clone());
         }
+        "surrounding_lyrics" => {
+            cfg.show_surrounding_lyrics = !cfg.show_surrounding_lyrics;
+            ConfigManager::save(&cfg);
+            let _ = app.emit("config-updated", cfg.clone());
+        }
         "always_on_top" => {
             cfg.always_on_top = !cfg.always_on_top;
             ConfigManager::save(&cfg);
@@ -677,11 +750,19 @@ fn handle_menu_action(
             }
         }
         "clear_cache" => {
+            if let Some(manager) = app.try_state::<Arc<LyricsRequestManager>>() {
+                manager.cancel_all();
+            }
+            if let Some(provider) = app.try_state::<Arc<LyricsProvider>>() {
+                provider.clear_memory_cache();
+            }
             perform_cache_clear();
             let _ = app.emit("clear-cache", ());
         }
         "exit" => {
-            std::process::exit(0);
+            drop(cfg);
+            perform_graceful_exit(app);
+            return;
         }
         _ => {}
     }
@@ -692,16 +773,26 @@ fn handle_menu_action(
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+
     let config = ConfigManager::load();
     let config_state = Arc::new(Mutex::new(config.clone()));
     let tray_menu_checks: Arc<Mutex<Option<TrayMenuChecks>>> = Arc::new(Mutex::new(None));
     let settings_window_creation = Arc::new(Mutex::new(()));
     let media_worker = Arc::new(MediaSessionWorker::new());
+    let lyrics_provider = Arc::new(LyricsProvider::new());
+    let lyrics_request_manager = Arc::new(LyricsRequestManager::new());
     let initial_update = load_cached_update();
     let update_state: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(initial_update.clone()));
 
     let config_for_setup = config.clone();
     let config_state_for_tray = Arc::clone(&config_state);
+    let config_state_for_worker = Arc::clone(&config_state);
+    let config_state_for_system = Arc::clone(&config_state);
     let tray_menu_checks_for_setup = Arc::clone(&tray_menu_checks);
     let update_state_for_setup = Arc::clone(&update_state);
     let initial_update_for_setup = initial_update;
@@ -712,6 +803,9 @@ fn main() {
         .manage(Arc::clone(&tray_menu_checks))
         .manage(settings_window_creation)
         .manage(Arc::clone(&update_state))
+        .manage(media_worker)
+        .manage(lyrics_provider)
+        .manage(lyrics_request_manager)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -724,7 +818,7 @@ fn main() {
             check_for_updates,
             open_in_browser,
             get_current_media,
-            save_config,
+            fetch_lyrics,
             apply_settings,
             move_window_by,
             save_window_position,
@@ -743,15 +837,15 @@ fn main() {
         .setup(move |app| {
             let window = app.get_webview_window("main").expect("main window missing");
 
-            // Compute taskbar dock position
+            // Compute DPI-aware taskbar dock position and physical size
             let bounds = TaskbarManager::widget_bounds(config_for_setup.width, config_for_setup.height);
             let x = bounds.x + config_for_setup.taskbar_offset_x;
             let y = bounds.y + config_for_setup.taskbar_offset_y;
 
             let _ = window.set_position(PhysicalPosition::new(x, y));
-            let _ = window.set_size(LogicalSize::new(
-                config_for_setup.width as f64,
-                config_for_setup.height as f64,
+            let _ = window.set_size(PhysicalSize::new(
+                bounds.width.max(1) as u32,
+                bounds.height.max(1) as u32,
             ));
             let _ = window.set_always_on_top(config_for_setup.always_on_top);
 
@@ -768,7 +862,7 @@ fn main() {
                     const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
                     const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
-                    let _ = SetWinEventHook(
+                    let hook = SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
                         EVENT_SYSTEM_FOREGROUND,
                         None,
@@ -777,11 +871,17 @@ fn main() {
                         0,
                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                     );
+                    if !hook.is_invalid() {
+                        WINEVENT_HOOK.store(hook.0 as isize, Ordering::Release);
+                    }
                 }
 
                 let z_order_app = app.handle().clone();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_millis(150));
+                    if APP_EXITING.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !ALWAYS_ON_TOP.load(Ordering::Relaxed)
                         || TOPMOST_CHECK_PENDING.swap(true, Ordering::AcqRel)
                     {
@@ -801,6 +901,24 @@ fn main() {
                     }
                 });
             }
+
+            // Listen for Explorer restarts, display/workarea changes, and sleep/resume
+            let system_app = app.handle().clone();
+            let system_cfg_state = Arc::clone(&config_state_for_system);
+            TaskbarManager::start_system_event_listener(move || {
+                if APP_EXITING.load(Ordering::Acquire) {
+                    return;
+                }
+                let app_handle = system_app.clone();
+                let cfg_state = Arc::clone(&system_cfg_state);
+                let _ = system_app.run_on_main_thread(move || {
+                    if let Ok(cfg) = cfg_state.lock() {
+                        let snapshot = cfg.clone();
+                        drop(cfg);
+                        reposition_overlay_window(&app_handle, &snapshot);
+                    }
+                });
+            });
 
             let _ = window.show();
             apply_win32_window_styles(&window, config_for_setup.locked);
@@ -865,7 +983,7 @@ fn main() {
 
             // Start Media Session Worker
             let app_handle = app.handle().clone();
-            worker_for_run.start(move |payload| {
+            worker_for_run.start(config_state_for_worker, move |payload| {
                 let _ = app_handle.emit("media-update", payload);
             });
 

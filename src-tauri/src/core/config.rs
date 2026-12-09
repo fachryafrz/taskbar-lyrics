@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -17,6 +21,12 @@ pub struct AppConfig {
     pub always_on_top: bool,
     #[serde(default)]
     pub run_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub show_surrounding_lyrics: bool,
+    #[serde(default)]
+    pub preferred_media_apps: Vec<String>,
+    #[serde(default)]
+    pub ignored_media_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +39,7 @@ pub struct SettingsUpdate {
     pub wrap_long_lyrics: Option<bool>,
     pub always_on_top: Option<bool>,
     pub run_on_startup: Option<bool>,
+    pub show_surrounding_lyrics: Option<bool>,
 }
 
 impl SettingsUpdate {
@@ -64,6 +75,9 @@ impl SettingsUpdate {
         if let Some(run_on_startup) = self.run_on_startup {
             config.run_on_startup = run_on_startup;
         }
+        if let Some(show_surrounding_lyrics) = self.show_surrounding_lyrics {
+            config.show_surrounding_lyrics = show_surrounding_lyrics;
+        }
 
         Ok(())
     }
@@ -76,13 +90,16 @@ impl Default for AppConfig {
             height: 42,
             taskbar_offset_x: 0,
             taskbar_offset_y: 0,
-            lyric_offset_milliseconds: 300,
+            lyric_offset_milliseconds: 0,
             font_size: 12,
             locked: false,
             wrap_long_lyrics: true,
             visible: true,
             always_on_top: true,
             run_on_startup: false,
+            show_surrounding_lyrics: true,
+            preferred_media_apps: Vec::new(),
+            ignored_media_apps: Vec::new(),
         }
     }
 }
@@ -276,6 +293,9 @@ mod tests {
 
         let config: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(!config.run_on_startup);
+        assert!(config.show_surrounding_lyrics);
+        assert!(config.preferred_media_apps.is_empty());
+        assert!(config.ignored_media_apps.is_empty());
         assert_eq!(config.width, 500);
         assert_eq!(config.height, 50);
     }
@@ -293,5 +313,20 @@ mod tests {
         .unwrap();
 
         assert!(config.run_on_startup);
+    }
+
+    #[test]
+    fn settings_update_can_toggle_show_surrounding_lyrics() {
+        let mut config = AppConfig::default();
+        assert!(config.show_surrounding_lyrics);
+
+        SettingsUpdate {
+            show_surrounding_lyrics: Some(false),
+            ..SettingsUpdate::default()
+        }
+        .apply_to(&mut config)
+        .unwrap();
+
+        assert!(!config.show_surrounding_lyrics);
     }
 }

@@ -11,6 +11,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     height: { input: document.getElementById("height"), error: document.getElementById("height-error") },
     fontSize: { input: document.getElementById("font-size"), error: document.getElementById("font-size-error") },
     lyricOffsetMilliseconds: { input: document.getElementById("lyric-offset"), error: document.getElementById("lyric-offset-error") },
+    showSurroundingLyrics: { input: document.getElementById("show-surrounding-lyrics"), error: null },
     wrapLongLyrics: { input: document.getElementById("wrap-long-lyrics"), error: null },
     alwaysOnTop: { input: document.getElementById("always-on-top"), error: null },
     runOnStartup: { input: document.getElementById("run-on-startup"), error: null },
@@ -66,6 +67,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       height: config?.height,
       fontSize: config?.fontSize,
       lyricOffsetMilliseconds: config?.lyricOffsetMilliseconds,
+      showSurroundingLyrics: config?.showSurroundingLyrics ?? true,
       wrapLongLyrics: config?.wrapLongLyrics,
       alwaysOnTop: config?.alwaysOnTop,
       runOnStartup: config?.runOnStartup ?? false,
@@ -73,7 +75,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     for (const name of fieldNames) {
       const value = normalized[name];
-      if (typeof value !== (name === "wrapLongLyrics" || name === "alwaysOnTop" || name === "runOnStartup" ? "boolean" : "number")) {
+      if (typeof value !== (name === "showSurroundingLyrics" || name === "wrapLongLyrics" || name === "alwaysOnTop" || name === "runOnStartup" ? "boolean" : "number")) {
         throw new Error("Taskbar Lyrics returned incomplete settings.");
       }
       if (typeof value === "number" && !Number.isInteger(value)) {
@@ -290,10 +292,34 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const releaseNotes = [
     {
-      version: "0.1.1",
-      date: "November 2026",
+      version: "0.2.0",
+      date: "December 2026",
       tag: "Current",
       sections: [
+        {
+          title: "What's New",
+          items: [
+            "Displays the upcoming next lyric below the active line, with a toggle in Settings and menus.",
+            "Smooth rising transition animation as lyrics advance line by line.",
+            "Automatically prioritizes actively playing media apps and prevents duplicate app instances.",
+            "Automatically re-docks after Explorer restarts, display changes, or waking from sleep.",
+          ],
+        },
+        {
+          title: "Improvements",
+          items: [
+            "Reliable offline lyrics cache and faster song switching without stale lyrics.",
+            "Lower background CPU usage by removing duplicate media checks and redundant cover art encoding.",
+            "Improved taskbar alignment on high-DPI displays (125%–200%).",
+            "Default lyric sync offset set to 0 ms with smoother seek-to-start handling.",
+          ],
+        },
+      ],
+    },
+    {
+      version: "0.1.1",
+      date: "November 2026",
+      tag: null,
         {
           title: "What's New",
           items: [

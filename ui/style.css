@@ -63,21 +63,33 @@ html, body {
 }
 
 .lyric-slot {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 2px;
   overflow: hidden;
-  padding: 2px 0;
+  padding: 1px 0;
 }
 
-@keyframes lyricFadeUp {
+@keyframes lyricExitUp {
   0% {
-    opacity: 0;
-    transform: translateY(4px);
+    opacity: 1;
+    transform: translateY(0);
   }
-  35% {
-    opacity: 0.85;
+  100% {
+    opacity: 0;
+    transform: translateY(calc(-100% - 4px));
+  }
+}
+
+@keyframes lyricEnterUp {
+  0% {
+    opacity: 0.45;
+    transform: translateY(14px);
   }
   100% {
     opacity: 1;
@@ -85,21 +97,91 @@ html, body {
   }
 }
 
+@keyframes nextEnterUp {
+  0% {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes lyricCrossfade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
 .lyric {
-  font-size: 13px;
+  width: 100%;
+  font-size: 12px;
   font-weight: 600;
   color: #FFFFFF;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
-  line-height: 1.25;
-  padding-bottom: 2px;
+  line-height: 1.2;
   will-change: transform, opacity;
 }
 
-.lyric.fade-up {
-  animation: lyricFadeUp 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+.lyric-adjacent {
+  font-size: 10px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.58);
+  line-height: 1.1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+}
+
+.lyric-adjacent.is-placeholder {
+  visibility: hidden;
+}
+
+.lyric-slot.single-line .lyric-adjacent,
+.lyric-slot.no-surrounding .lyric-adjacent {
+  display: none;
+}
+
+.lyric-slot.single-line .lyric-active,
+.lyric-slot.no-surrounding .lyric-active {
+  line-height: 1.25;
+  padding-bottom: 2px;
+}
+
+.lyric-exiting {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  animation: lyricExitUp 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.lyric-active.slide-up {
+  animation: lyricEnterUp 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.lyric-adjacent.slide-up {
+  animation: nextEnterUp 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.lyric.crossfade {
+  animation: lyricCrossfade 180ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lyric-exiting {
+    display: none;
+  }
+  .lyric-active.slide-up,
+  .lyric-adjacent.slide-up,
+  .lyric.crossfade {
+    animation: none;
+  }
 }
 
 .hidden {

@@ -1,17 +1,30 @@
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, APPBARDATA, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible,
-    SetWindowPos, SystemParametersInfoW, GW_HWNDPREV, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClassNameW, GetMessageW, GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetWindowPos,
+    SystemParametersInfoW, TranslateMessage, CW_USEDEFAULT, GW_HWNDPREV, HWND_TOPMOST, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
+
+static SYSTEM_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static REPOSITION_GEN: AtomicU64 = AtomicU64::new(0);
+static REPOSITION_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetBounds {
@@ -22,8 +35,69 @@ pub struct WidgetBounds {
     pub edge: u32,
 }
 
+pub fn logical_to_physical(logical: i32, scale_factor: f64) -> i32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return logical;
+    }
+    ((logical as f64) * scale_factor).round() as i32
+}
+
+fn compute_dock_position(taskbar_rect: RECT, width: i32, height: i32, edge: u32) -> (i32, i32) {
+    let taskbar_h = taskbar_rect.bottom - taskbar_rect.top;
+    match edge {
+        ABE_LEFT => (taskbar_rect.left + 4, taskbar_rect.top + 100),
+        ABE_RIGHT => (taskbar_rect.right - width - 4, taskbar_rect.top + 100),
+        ABE_TOP => (
+            taskbar_rect.left + 8,
+            taskbar_rect.top + ((taskbar_h - height) / 2),
+        ),
+        _ => (
+            taskbar_rect.left + 8,
+            taskbar_rect.top + ((taskbar_h - height) / 2),
+        ),
+    }
+}
+
 fn rects_overlap(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn schedule_reposition() {
+    let my_gen = REPOSITION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if REPOSITION_GEN.load(Ordering::SeqCst) == my_gen {
+            if let Some(cb) = REPOSITION_CALLBACK.get() {
+                cb();
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn system_event_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    let is_taskbar_created = taskbar_created != 0 && msg == taskbar_created;
+    let is_workarea_change = msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize;
+    let is_power_resume = msg == WM_POWERBROADCAST
+        && (wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
+            || wparam.0 == PBT_APMRESUMESUSPEND as usize);
+
+    if is_taskbar_created || msg == WM_DISPLAYCHANGE || is_workarea_change || is_power_resume {
+        schedule_reposition();
+    } else if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    } else if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub struct TaskbarManager;
@@ -36,6 +110,16 @@ impl TaskbarManager {
         } else {
             Some(hwnd)
         }
+    }
+
+    pub fn taskbar_scale_factor() -> f64 {
+        if let Some(hwnd) = Self::taskbar_window() {
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            if dpi > 0 {
+                return dpi as f64 / 96.0;
+            }
+        }
+        1.0
     }
 
     fn is_under_taskbar(window: HWND) -> bool {
@@ -89,7 +173,11 @@ impl TaskbarManager {
         }
     }
 
-    pub fn widget_bounds(width: i32, height: i32) -> WidgetBounds {
+    pub fn widget_bounds(logical_width: i32, logical_height: i32) -> WidgetBounds {
+        let scale = Self::taskbar_scale_factor();
+        let width = logical_to_physical(logical_width, scale);
+        let height = logical_to_physical(logical_height, scale);
+
         let mut app_bar = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             ..Default::default()
@@ -196,7 +284,7 @@ impl TaskbarManager {
                 } else {
                     taskbar_rect = RECT {
                         left: 0,
-                        top: screen_h - 48,
+                        top: screen_h - logical_to_physical(48, scale),
                         right: screen_w,
                         bottom: screen_h,
                     };
@@ -205,13 +293,7 @@ impl TaskbarManager {
             }
         }
 
-        let taskbar_h = taskbar_rect.bottom - taskbar_rect.top;
-        let (x, y) = match edge {
-            ABE_LEFT => (taskbar_rect.left + 4, taskbar_rect.top + 100),
-            ABE_RIGHT => (taskbar_rect.right - width - 4, taskbar_rect.top + 100),
-            ABE_TOP => (taskbar_rect.left + 8, taskbar_rect.top + ((taskbar_h - height) / 2)),
-            _ => (taskbar_rect.left + 8, taskbar_rect.top + ((taskbar_h - height) / 2)),
-        };
+        let (x, y) = compute_dock_position(taskbar_rect, width, height, edge);
 
         WidgetBounds {
             x,
@@ -220,5 +302,99 @@ impl TaskbarManager {
             height,
             edge,
         }
+    }
+
+    pub fn start_system_event_listener<F>(on_reposition: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = REPOSITION_CALLBACK.set(Arc::new(on_reposition));
+
+        std::thread::spawn(|| unsafe {
+            let registered = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(registered, Ordering::Relaxed);
+
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let class_name = w!("TaskbarLyricsSystemEventWnd");
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(system_event_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!(""),
+                WS_OVERLAPPED,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                0,
+                0,
+                None,
+                None,
+                hinstance,
+                None,
+            );
+
+            let Ok(hwnd) = hwnd else {
+                return;
+            };
+            if hwnd.0.is_null() {
+                return;
+            }
+
+            SYSTEM_LISTENER_HWND.store(hwnd.0 as isize, Ordering::Release);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            SYSTEM_LISTENER_HWND.store(0, Ordering::Release);
+        });
+    }
+
+    pub fn stop_system_event_listener() {
+        let raw = SYSTEM_LISTENER_HWND.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_to_physical_scales_accurately() {
+        assert_eq!(logical_to_physical(400, 1.0), 400);
+        assert_eq!(logical_to_physical(42, 1.5), 63);
+        assert_eq!(logical_to_physical(42, 1.25), 53);
+        assert_eq!(logical_to_physical(400, 0.0), 400);
+    }
+
+    #[test]
+    fn compute_dock_position_centers_vertically_at_scaled_dpi() {
+        // 150% DPI: 48dp taskbar = 72px physical, 42dp overlay = 63px physical
+        let taskbar = RECT {
+            left: 0,
+            top: 1008,
+            right: 1920,
+            bottom: 1080,
+        };
+        let phys_w = logical_to_physical(400, 1.5);
+        let phys_h = logical_to_physical(42, 1.5);
+        let (x, y) = compute_dock_position(taskbar, phys_w, phys_h, ABE_BOTTOM);
+        assert_eq!(x, 8);
+        assert_eq!(y, 1008 + ((72 - 63) / 2));
     }
 }

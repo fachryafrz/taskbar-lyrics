@@ -292,9 +292,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const releaseNotes = [
     {
-      version: "0.2.0",
+      version: "0.2.1",
       date: "December 2026",
       tag: "Current",
+      sections: [
+        {
+          title: "Fixes",
+          items: [
+            "Fixed an issue where controls in the Settings window remained disabled.",
+          ],
+        },
+      ],
+    },
+    {
+      version: "0.2.0",
+      date: "December 2026",
+      tag: null,
       sections: [
         {
           title: "What's New",
@@ -320,6 +333,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       version: "0.1.1",
       date: "November 2026",
       tag: null,
+      sections: [
         {
           title: "What's New",
           items: [

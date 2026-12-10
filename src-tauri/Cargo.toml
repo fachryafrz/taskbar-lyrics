@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-lyrics"
-version = "0.2.0"
+version = "0.2.1"
 description = "Live lyrics on your taskbar"
 authors = ["Fachry Dwi Afriza <fachry.dwi.fd.fda@gmail.com>"]
 license = "MIT"

@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-lyrics"
-version = "0.2.1"
+version = "0.3.0"
 description = "Live lyrics on your taskbar"
 authors = ["Fachry Dwi Afriza <fachry.dwi.fd.fda@gmail.com>"]
 license = "MIT"
@@ -31,6 +31,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_Security",
     "Win32_System_Threading",
     "Media_Control",

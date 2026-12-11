@@ -37,11 +37,24 @@ pub struct NormalizedTrack {
     pub clean_artist: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsCandidate {
+    pub id: u64,
+    pub track_name: String,
+    pub artist_name: String,
+    pub album_name: String,
+    pub duration_secs: u64,
+    pub line_count: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrcLibItem {
+    id: Option<u64>,
     track_name: Option<String>,
     artist_name: Option<String>,
+    album_name: Option<String>,
     duration: Option<f64>,
     instrumental: Option<bool>,
     synced_lyrics: Option<String>,
@@ -189,6 +202,76 @@ pub fn normalize_track_identifier(raw_title: &str, raw_artist: &str) -> Normaliz
     }
 }
 
+fn score_lyrics_item(
+    item: &LrcLibItem,
+    norm_title: &str,
+    norm_artist: &str,
+    target_duration_ms: u64,
+) -> Option<i32> {
+    let has_synced = item
+        .synced_lyrics
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_plain = item
+        .plain_lyrics
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_synced && !has_plain {
+        return None;
+    }
+
+    let mut score = 0;
+    let item_title = item
+        .track_name
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let item_artist = item
+        .artist_name
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if has_synced {
+        score += 50;
+    }
+
+    if item_title == norm_title {
+        score += 100;
+    } else if !item_title.is_empty()
+        && !norm_title.is_empty()
+        && (item_title.contains(norm_title) || norm_title.contains(&item_title))
+    {
+        score += 40;
+    }
+
+    if !norm_artist.is_empty() && !is_browser_name(norm_artist) {
+        if item_artist == norm_artist {
+            score += 80;
+        } else if !item_artist.is_empty()
+            && (item_artist.contains(norm_artist) || norm_artist.contains(&item_artist))
+        {
+            score += 30;
+        }
+    }
+
+    if target_duration_ms > 0 {
+        if let Some(item_dur) = item.duration {
+            let target_secs = (target_duration_ms as f64 / 1000.0).round();
+            let dur_diff = (item_dur - target_secs).abs();
+            if dur_diff <= 3.0 {
+                score += 40;
+            } else if dur_diff <= 10.0 {
+                score += 20;
+            }
+        }
+    }
+
+    Some(score)
+}
+
 fn find_best_lyrics_match<'a>(
     items: &'a [LrcLibItem],
     target_title: &str,
@@ -206,66 +289,10 @@ fn find_best_lyrics_match<'a>(
     let mut highest_score = -1;
 
     for item in items {
-        let has_synced = item
-            .synced_lyrics
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_plain = item
-            .plain_lyrics
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_synced && !has_plain {
+        let Some(score) = score_lyrics_item(item, &norm_title, &norm_artist, target_duration_ms)
+        else {
             continue;
-        }
-
-        let mut score = 0;
-        let item_title = item
-            .track_name
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let item_artist = item
-            .artist_name
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-
-        if has_synced {
-            score += 50;
-        }
-
-        if item_title == norm_title {
-            score += 100;
-        } else if !item_title.is_empty()
-            && !norm_title.is_empty()
-            && (item_title.contains(&norm_title) || norm_title.contains(&item_title))
-        {
-            score += 40;
-        }
-
-        if !norm_artist.is_empty() && !is_browser_name(&norm_artist) {
-            if item_artist == norm_artist {
-                score += 80;
-            } else if !item_artist.is_empty()
-                && (item_artist.contains(&norm_artist) || norm_artist.contains(&item_artist))
-            {
-                score += 30;
-            }
-        }
-
-        if target_duration_ms > 0 {
-            if let Some(item_dur) = item.duration {
-                let target_secs = (target_duration_ms as f64 / 1000.0).round();
-                let dur_diff = (item_dur - target_secs).abs();
-                if dur_diff <= 3.0 {
-                    score += 40;
-                } else if dur_diff <= 10.0 {
-                    score += 20;
-                }
-            }
-        }
+        };
 
         if score > highest_score {
             highest_score = score;
@@ -282,6 +309,63 @@ fn find_best_lyrics_match<'a>(
             })
         })
         .or_else(|| items.first())
+}
+
+fn rank_synced_candidates(
+    items: &[LrcLibItem],
+    target_title: &str,
+    target_artist: &str,
+    target_duration_ms: u64,
+    limit: usize,
+) -> Vec<LyricsCandidate> {
+    let norm_title = target_title.trim().to_ascii_lowercase();
+    let norm_artist = target_artist.trim().to_ascii_lowercase();
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut scored: Vec<(i32, LyricsCandidate)> = Vec::new();
+
+    for item in items {
+        let Some(id) = item.id else {
+            continue;
+        };
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let Some(synced) = item.synced_lyrics.as_deref() else {
+            continue;
+        };
+        let parsed = parse_lrc(synced);
+        if parsed.is_empty() {
+            continue;
+        }
+        let score =
+            score_lyrics_item(item, &norm_title, &norm_artist, target_duration_ms).unwrap_or(0);
+        let duration_secs = item
+            .duration
+            .map(|d| d.max(0.0).round() as u64)
+            .unwrap_or(0);
+
+        scored.push((
+            score,
+            LyricsCandidate {
+                id,
+                track_name: item
+                    .track_name
+                    .clone()
+                    .unwrap_or_else(|| target_title.to_string()),
+                artist_name: item
+                    .artist_name
+                    .clone()
+                    .unwrap_or_else(|| target_artist.to_string()),
+                album_name: item.album_name.clone().unwrap_or_default(),
+                duration_secs,
+                line_count: parsed.len(),
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.into_iter().take(limit).map(|(_, c)| c).collect()
 }
 
 struct MemoryCache {
@@ -742,6 +826,120 @@ impl LyricsProvider {
 
         result
     }
+
+    pub async fn fetch_by_id(&self, track_key: &str, lrclib_id: u64) -> Result<LyricsResult, String> {
+        let cache_key = format!("lrclib_id::{}", lrclib_id);
+
+        if let Ok(cache) = self.memory_cache.read() {
+            if let Some(mut res) = cache.get(&cache_key) {
+                res.track_key = track_key.to_string();
+                return Ok(res);
+            }
+        }
+
+        if let Some(disk_path) = Self::disk_cache_path(&cache_key) {
+            if let Ok(content) = fs::read_to_string(&disk_path) {
+                if let Ok(mut res) = serde_json::from_str::<LyricsResult>(&content) {
+                    res.track_key = track_key.to_string();
+                    if let Ok(mut cache) = self.memory_cache.write() {
+                        cache.insert(cache_key.clone(), res.clone());
+                    }
+                    return Ok(res);
+                }
+            }
+        }
+
+        let url = format!("https://lrclib.net/api/get/{}", lrclib_id);
+        let outcome = self
+            .send_with_retry(|client| client.get(&url), false)
+            .await;
+
+        match outcome {
+            HttpFetchOutcome::FoundItem(item) => {
+                let result = Self::item_to_result(track_key, &item)
+                    .ok_or_else(|| "Selected version does not contain synchronized lyrics.".to_string())?;
+                if Self::is_cacheable(&result) {
+                    if let Ok(mut cache) = self.memory_cache.write() {
+                        cache.insert(cache_key.clone(), result.clone());
+                    }
+                    if let Some(disk_path) = Self::disk_cache_path(&cache_key) {
+                        if let Ok(json) = serde_json::to_string(&result) {
+                            let _ = fs::write(disk_path, json);
+                            Self::prune_disk_cache(20, 300);
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            HttpFetchOutcome::RateLimited => Err("Lyrics service rate limit reached.".into()),
+            HttpFetchOutcome::TransientError(err) => Err(err),
+            HttpFetchOutcome::NotFound | HttpFetchOutcome::SearchItems(_) => {
+                Err("Selected lyrics version was not found.".into())
+            }
+        }
+    }
+
+    pub async fn search_candidates(
+        &self,
+        raw_title: &str,
+        raw_artist: &str,
+        duration_ms: u64,
+    ) -> Result<Vec<LyricsCandidate>, String> {
+        let normalized = normalize_track_identifier(raw_title, raw_artist);
+        if normalized.clean_title.is_empty() {
+            return Err("Track metadata is incomplete.".into());
+        }
+
+        let query =
+            if !normalized.clean_artist.is_empty() && !is_browser_name(&normalized.clean_artist) {
+                format!("{} {}", normalized.clean_title, normalized.clean_artist)
+            } else {
+                normalized.clean_title.clone()
+            };
+
+        let mut all_items: Vec<LrcLibItem> = Vec::new();
+        let outcome = self
+            .send_with_retry(
+                |client| {
+                    client
+                        .get("https://lrclib.net/api/search")
+                        .query(&[("q", query.as_str())])
+                },
+                true,
+            )
+            .await;
+
+        match outcome {
+            HttpFetchOutcome::SearchItems(items) => all_items.extend(items),
+            HttpFetchOutcome::RateLimited => return Err("Lyrics service rate limit reached.".into()),
+            HttpFetchOutcome::TransientError(err) => return Err(err),
+            HttpFetchOutcome::NotFound | HttpFetchOutcome::FoundItem(_) => {}
+        }
+
+        if all_items.len() < 4 && normalized.clean_title != query {
+            if let HttpFetchOutcome::SearchItems(more) = self
+                .send_with_retry(
+                    |client| {
+                        client
+                            .get("https://lrclib.net/api/search")
+                            .query(&[("q", normalized.clean_title.as_str())])
+                    },
+                    true,
+                )
+                .await
+            {
+                all_items.extend(more);
+            }
+        }
+
+        Ok(rank_synced_candidates(
+            &all_items,
+            &normalized.clean_title,
+            &normalized.clean_artist,
+            duration_ms,
+            8,
+        ))
+    }
 }
 
 pub struct LyricsRequestManager {
@@ -773,6 +971,7 @@ impl LyricsRequestManager {
         album: String,
         duration_ms: u64,
         isrc: Option<String>,
+        preferred_lrclib_id: Option<u64>,
     ) -> Option<LyricsResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let my_gen = {
@@ -783,9 +982,21 @@ impl LyricsRequestManager {
             }
 
             let handle = tauri::async_runtime::spawn(async move {
-                let result = provider
-                    .fetch(&raw_title, &raw_artist, &album, duration_ms, isrc.as_deref())
-                    .await;
+                let normalized = normalize_track_identifier(&raw_title, &raw_artist);
+                let result = if let Some(id) = preferred_lrclib_id {
+                    match provider.fetch_by_id(&normalized.key, id).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            provider
+                                .fetch(&raw_title, &raw_artist, &album, duration_ms, isrc.as_deref())
+                                .await
+                        }
+                    }
+                } else {
+                    provider
+                        .fetch(&raw_title, &raw_artist, &album, duration_ms, isrc.as_deref())
+                        .await
+                };
                 let _ = tx.send(result);
             });
             *guard = Some(handle);
@@ -843,16 +1054,20 @@ mod tests {
     fn best_match_prefers_synced_exact_title_artist_and_duration() {
         let items = vec![
             LrcLibItem {
+                id: Some(1),
                 track_name: Some("Song".into()),
                 artist_name: Some("Other".into()),
+                album_name: Some("Album A".into()),
                 duration: Some(200.0),
                 instrumental: Some(false),
                 synced_lyrics: None,
                 plain_lyrics: Some("plain".into()),
             },
             LrcLibItem {
+                id: Some(2),
                 track_name: Some("Song".into()),
                 artist_name: Some("Artist".into()),
+                album_name: Some("Album B".into()),
                 duration: Some(180.0),
                 instrumental: Some(false),
                 synced_lyrics: Some("[00:01.00]Line".into()),
@@ -862,6 +1077,12 @@ mod tests {
 
         let best = find_best_lyrics_match(&items, "Song", "Artist", 181_000).unwrap();
         assert_eq!(best.artist_name.as_deref(), Some("Artist"));
+
+        let candidates = rank_synced_candidates(&items, "Song", "Artist", 181_000, 8);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, 2);
+        assert_eq!(candidates[0].album_name, "Album B");
+        assert_eq!(candidates[0].line_count, 1);
     }
 
     #[test]

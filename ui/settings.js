@@ -11,12 +11,34 @@ document.addEventListener("DOMContentLoaded", async () => {
     height: { input: document.getElementById("height"), error: document.getElementById("height-error") },
     fontSize: { input: document.getElementById("font-size"), error: document.getElementById("font-size-error") },
     lyricOffsetMilliseconds: { input: document.getElementById("lyric-offset"), error: document.getElementById("lyric-offset-error") },
+    themeMode: { input: document.getElementById("theme-mode"), error: null },
+    textAlign: { input: document.getElementById("text-align"), error: null },
+    showAlbumArt: { input: document.getElementById("show-album-art"), error: null },
     showSurroundingLyrics: { input: document.getElementById("show-surrounding-lyrics"), error: null },
+    marqueeLongLyrics: { input: document.getElementById("marquee-long-lyrics"), error: null },
     wrapLongLyrics: { input: document.getElementById("wrap-long-lyrics"), error: null },
+    autoHideWhenIdle: { input: document.getElementById("auto-hide-when-idle"), error: null },
+    hideInFullscreen: { input: document.getElementById("hide-in-fullscreen"), error: null },
+    clickThroughWhenLocked: { input: document.getElementById("click-through-when-locked"), error: null },
     alwaysOnTop: { input: document.getElementById("always-on-top"), error: null },
     runOnStartup: { input: document.getElementById("run-on-startup"), error: null },
+    preferredMediaApps: { input: document.getElementById("preferred-media-apps"), error: null },
+    ignoredMediaApps: { input: document.getElementById("ignored-media-apps"), error: null },
   };
   const fieldNames = Object.keys(fields);
+  const booleanFields = new Set([
+    "showAlbumArt",
+    "showSurroundingLyrics",
+    "marqueeLongLyrics",
+    "wrapLongLyrics",
+    "autoHideWhenIdle",
+    "hideInFullscreen",
+    "clickThroughWhenLocked",
+    "alwaysOnTop",
+    "runOnStartup",
+  ]);
+  const stringFields = new Set(["themeMode", "textAlign"]);
+  const listFields = new Set(["preferredMediaApps", "ignoredMediaApps"]);
   const numericBounds = {
     width: { min: 400, max: 2147483647 },
     height: { min: 42, max: 2147483647 },
@@ -45,9 +67,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     return String(error);
   }
 
+  function parseAppList(raw) {
+    if (Array.isArray(raw)) {
+      return raw.map((item) => String(item).trim()).filter(Boolean);
+    }
+    return String(raw || "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
   function readField(name) {
     const input = fields[name].input;
     if (input.type === "checkbox") return input.checked;
+    if (listFields.has(name)) return parseAppList(input.value);
+    if (stringFields.has(name)) return input.value;
     if (!input.value.trim() || !Number.isInteger(input.valueAsNumber)) return null;
     return input.valueAsNumber;
   }
@@ -56,6 +90,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     const input = fields[name].input;
     if (input.type === "checkbox") {
       input.checked = value;
+    } else if (listFields.has(name)) {
+      input.value = Array.isArray(value) ? value.join(", ") : "";
     } else {
       input.value = String(value);
     }
@@ -67,19 +103,33 @@ document.addEventListener("DOMContentLoaded", async () => {
       height: config?.height,
       fontSize: config?.fontSize,
       lyricOffsetMilliseconds: config?.lyricOffsetMilliseconds,
+      themeMode: config?.themeMode ?? "auto",
+      textAlign: config?.textAlign ?? "left",
+      showAlbumArt: config?.showAlbumArt ?? true,
       showSurroundingLyrics: config?.showSurroundingLyrics ?? true,
+      marqueeLongLyrics: config?.marqueeLongLyrics ?? true,
       wrapLongLyrics: config?.wrapLongLyrics,
+      autoHideWhenIdle: config?.autoHideWhenIdle ?? false,
+      hideInFullscreen: config?.hideInFullscreen ?? true,
+      clickThroughWhenLocked: config?.clickThroughWhenLocked ?? false,
       alwaysOnTop: config?.alwaysOnTop,
       runOnStartup: config?.runOnStartup ?? false,
+      preferredMediaApps: parseAppList(config?.preferredMediaApps ?? []),
+      ignoredMediaApps: parseAppList(config?.ignoredMediaApps ?? []),
     };
 
     for (const name of fieldNames) {
       const value = normalized[name];
-      if (typeof value !== (name === "showSurroundingLyrics" || name === "wrapLongLyrics" || name === "alwaysOnTop" || name === "runOnStartup" ? "boolean" : "number")) {
-        throw new Error("Taskbar Lyrics returned incomplete settings.");
-      }
-      if (typeof value === "number" && !Number.isInteger(value)) {
-        throw new Error("Taskbar Lyrics returned invalid numeric settings.");
+      if (booleanFields.has(name)) {
+        if (typeof value !== "boolean") throw new Error("Taskbar Lyrics returned incomplete settings.");
+      } else if (stringFields.has(name)) {
+        if (typeof value !== "string") throw new Error("Taskbar Lyrics returned incomplete settings.");
+      } else if (listFields.has(name)) {
+        if (!Array.isArray(value)) throw new Error("Taskbar Lyrics returned incomplete settings.");
+      } else {
+        if (typeof value !== "number" || !Number.isInteger(value)) {
+          throw new Error("Taskbar Lyrics returned invalid numeric settings.");
+        }
       }
     }
     return normalized;
@@ -87,7 +137,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function getFieldError(name) {
     const { input } = fields[name];
-    if (input.type === "checkbox") return "";
+    if (input.type === "checkbox" || stringFields.has(name) || listFields.has(name)) return "";
     const value = readField(name);
 
     if (!input.value.trim()) return "Enter a value.";
@@ -113,6 +163,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function isDirty(name) {
     const value = readField(name);
+    if (listFields.has(name)) {
+      const prev = savedValues[name] || [];
+      return value.length !== prev.length || value.some((v, idx) => v !== prev[idx]);
+    }
     return value === null || value !== savedValues[name];
   }
 
@@ -144,9 +198,146 @@ document.addEventListener("DOMContentLoaded", async () => {
     applyButton.disabled = !ready || saving || hasInvalidChangedField || Object.keys(update).length === 0;
   }
 
+  const trackOffsetsList = document.getElementById("track-offsets-list");
+  const clearTrackOffsetsBtn = document.getElementById("clear-track-offsets-btn");
+
+  function formatTrackKeyLabel(key) {
+    const parts = String(key || "").split(":::");
+    const title = (parts[0] || "").trim();
+    const artist = (parts[1] || "").trim();
+    const toTitleCase = (str) =>
+      str.replace(/\b\w/g, (ch) => ch.toUpperCase());
+    if (title && artist) return `${toTitleCase(title)} — ${toTitleCase(artist)}`;
+    return toTitleCase(title || artist || key);
+  }
+
+  function renderTrackOffsets(offsetsMap) {
+    if (!trackOffsetsList) return;
+    const entries = Object.entries(offsetsMap || {})
+      .filter(([, value]) => typeof value === "number" && value !== 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+
+    if (clearTrackOffsetsBtn) {
+      clearTrackOffsetsBtn.hidden = entries.length === 0;
+    }
+
+    trackOffsetsList.textContent = "";
+    if (entries.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "track-offsets-empty";
+      empty.textContent =
+        "No custom song offsets saved yet. Use right-click → Lyric Sync or Alt + Scroll on the overlay to adjust a song.";
+      trackOffsetsList.appendChild(empty);
+      return;
+    }
+
+    for (const [trackKey, offsetMs] of entries) {
+      const row = document.createElement("div");
+      row.className = "track-offset-row";
+
+      const label = document.createElement("span");
+      label.className = "track-offset-label";
+      label.textContent = formatTrackKeyLabel(trackKey);
+      label.title = label.textContent;
+
+      const controls = document.createElement("div");
+      controls.className = "track-offset-controls";
+
+      const input = document.createElement("input");
+      input.type = "number";
+      input.className = "track-offset-input";
+      input.min = "-30000";
+      input.max = "30000";
+      input.step = "50";
+      input.value = String(offsetMs);
+      input.setAttribute("aria-label", `Offset in milliseconds for ${label.textContent}`);
+
+      const unit = document.createElement("span");
+      unit.className = "unit";
+      unit.textContent = "ms";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "secondary-button";
+      saveBtn.textContent = "Save";
+      saveBtn.disabled = true;
+
+      const updateSaveBtn = () => {
+        const parsed = input.valueAsNumber;
+        const valid = input.value.trim() !== "" && Number.isInteger(parsed) && parsed >= -30000 && parsed <= 30000;
+        saveBtn.disabled = !valid || parsed === offsetMs;
+      };
+      input.addEventListener("input", updateSaveBtn);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          if (!saveBtn.disabled) saveBtn.click();
+        }
+      });
+
+      saveBtn.addEventListener("click", async () => {
+        const parsed = input.valueAsNumber;
+        if (!Number.isInteger(parsed)) return;
+        setError("");
+        try {
+          const updated = await window.__TAURI__.core.invoke("set_track_offset", {
+            trackKey,
+            offsetMs: parsed,
+          });
+          renderTrackOffsets(updated?.trackOffsets);
+          setStatus(parsed === 0 ? "Custom song offset removed." : "Custom song offset saved.");
+        } catch (error) {
+          setError(`Failed to save song offset: ${errorText(error)}`);
+        }
+      });
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "secondary-button";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", async () => {
+        setError("");
+        try {
+          const updated = await window.__TAURI__.core.invoke("set_track_offset", {
+            trackKey,
+            offsetMs: 0,
+          });
+          renderTrackOffsets(updated?.trackOffsets);
+          setStatus("Custom song offset removed.");
+        } catch (error) {
+          setError(`Failed to remove song offset: ${errorText(error)}`);
+        }
+      });
+
+      controls.appendChild(input);
+      controls.appendChild(unit);
+      controls.appendChild(saveBtn);
+      controls.appendChild(removeBtn);
+
+      row.appendChild(label);
+      row.appendChild(controls);
+      trackOffsetsList.appendChild(row);
+    }
+  }
+
+  if (clearTrackOffsetsBtn) {
+    clearTrackOffsetsBtn.addEventListener("click", async () => {
+      if (!ready || saving) return;
+      setError("");
+      try {
+        const updated = await window.__TAURI__.core.invoke("clear_all_track_offsets");
+        renderTrackOffsets(updated?.trackOffsets);
+        setStatus("All custom song offsets cleared.");
+      } catch (error) {
+        setError(`Failed to clear song offsets: ${errorText(error)}`);
+      }
+    });
+  }
+
   function setFormValues(config) {
     savedValues = normalizeConfig(config);
     for (const name of fieldNames) writeField(name, savedValues[name]);
+    renderTrackOffsets(config?.trackOffsets);
     touchedFields.clear();
     ready = true;
     fieldsContainer.disabled = false;
@@ -191,6 +382,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     savedValues = nextValues;
     for (const name of fieldNames) {
       if (!dirtyBeforeUpdate.has(name)) writeField(name, savedValues[name]);
+    }
+    if (config.trackOffsets && typeof config.trackOffsets === "object") {
+      renderTrackOffsets(config.trackOffsets);
     }
     renderFormState();
   }
@@ -248,8 +442,148 @@ document.addEventListener("DOMContentLoaded", async () => {
   retryButton.addEventListener("click", loadConfig);
 
   // Troubleshooting Actions
+  const switchLyricsBtn = document.getElementById("switch-lyrics-btn");
   const resetPositionBtn = document.getElementById("reset-position-btn");
   const clearCacheBtn = document.getElementById("clear-cache-btn");
+  const lyricsVersionModal = document.getElementById("lyrics-version-modal");
+  const lyricsVersionSubtitle = document.getElementById("lyrics-version-subtitle");
+  const lyricsVersionBody = document.getElementById("lyrics-version-body");
+  const closeLyricsVersionBtn = document.getElementById("close-lyrics-version-btn");
+  const dismissLyricsVersionBtn = document.getElementById("dismiss-lyrics-version-btn");
+  const resetLyricsVersionBtn = document.getElementById("reset-lyrics-version-btn");
+
+  let activeVersionTrackKey = "";
+
+  function formatDuration(secs) {
+    if (!secs || secs <= 0) return "--:--";
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function applyLyricsVersionChoice(lrclibId) {
+    if (!activeVersionTrackKey) return;
+    lyricsVersionBody.textContent = "";
+    const loading = document.createElement("p");
+    loading.className = "version-status-text";
+    loading.textContent = "Loading selected lyrics…";
+    lyricsVersionBody.appendChild(loading);
+    if (resetLyricsVersionBtn) resetLyricsVersionBtn.disabled = true;
+
+    try {
+      await window.__TAURI__.core.invoke("select_lyrics_version", {
+        trackKey: activeVersionTrackKey,
+        lrclibId,
+      });
+      setStatus(lrclibId === null ? "Lyrics reset to automatic match." : "Switched lyrics version.");
+      lyricsVersionModal?.close();
+    } catch (error) {
+      lyricsVersionBody.textContent = "";
+      const errEl = document.createElement("p");
+      errEl.className = "error-message";
+      errEl.textContent = `Could not switch lyrics: ${errorText(error)}`;
+      lyricsVersionBody.appendChild(errEl);
+    } finally {
+      if (resetLyricsVersionBtn) resetLyricsVersionBtn.disabled = false;
+    }
+  }
+
+  async function openLyricsVersionModal() {
+    if (!lyricsVersionModal || !lyricsVersionBody) return;
+    activeVersionTrackKey = "";
+    if (lyricsVersionSubtitle) {
+      lyricsVersionSubtitle.textContent = "Searching LRCLIB matches for the active track…";
+    }
+    if (resetLyricsVersionBtn) resetLyricsVersionBtn.hidden = true;
+    lyricsVersionBody.textContent = "";
+    const loading = document.createElement("p");
+    loading.className = "version-status-text";
+    loading.textContent = "Loading versions…";
+    lyricsVersionBody.appendChild(loading);
+    if (!lyricsVersionModal.open) {
+      lyricsVersionModal.showModal();
+    }
+
+    try {
+      const response = await window.__TAURI__.core.invoke("search_lyrics_versions");
+      activeVersionTrackKey = response.trackKey || "";
+      if (lyricsVersionSubtitle) {
+        lyricsVersionSubtitle.textContent = response.trackLabel || "Active track";
+      }
+      if (resetLyricsVersionBtn) {
+        resetLyricsVersionBtn.hidden = response.selectedId === null || response.selectedId === undefined;
+      }
+
+      lyricsVersionBody.textContent = "";
+      const candidates = Array.isArray(response.candidates) ? response.candidates : [];
+      if (candidates.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "version-status-text";
+        empty.textContent = "No synchronized lyrics versions were found on LRCLIB for this track.";
+        lyricsVersionBody.appendChild(empty);
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "version-candidate-list";
+      for (const item of candidates) {
+        const row = document.createElement("div");
+        const isSelected = response.selectedId === item.id;
+        row.className = isSelected ? "version-candidate-item is-selected" : "version-candidate-item";
+
+        const info = document.createElement("div");
+        info.className = "version-candidate-info";
+
+        const title = document.createElement("strong");
+        title.textContent = `${item.trackName} — ${item.artistName}`;
+        info.appendChild(title);
+
+        const meta = document.createElement("span");
+        meta.className = "field-help";
+        const parts = [];
+        if (item.albumName) parts.push(item.albumName);
+        parts.push(formatDuration(item.durationSecs));
+        parts.push(`${item.lineCount} lines`);
+        meta.textContent = parts.join(" • ");
+        info.appendChild(meta);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = isSelected ? "apply-button" : "secondary-button";
+        btn.textContent = isSelected ? "Selected" : "Use";
+        btn.disabled = isSelected;
+        btn.addEventListener("click", () => applyLyricsVersionChoice(item.id));
+
+        row.appendChild(info);
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+      lyricsVersionBody.appendChild(list);
+    } catch (error) {
+      lyricsVersionBody.textContent = "";
+      const errEl = document.createElement("p");
+      errEl.className = "version-status-text";
+      errEl.textContent = errorText(error);
+      lyricsVersionBody.appendChild(errEl);
+    }
+  }
+
+  if (switchLyricsBtn) {
+    switchLyricsBtn.addEventListener("click", openLyricsVersionModal);
+  }
+  if (lyricsVersionModal) {
+    const closeVersionModal = () => lyricsVersionModal.close();
+    if (closeLyricsVersionBtn) closeLyricsVersionBtn.addEventListener("click", closeVersionModal);
+    if (dismissLyricsVersionBtn) dismissLyricsVersionBtn.addEventListener("click", closeVersionModal);
+    if (resetLyricsVersionBtn) {
+      resetLyricsVersionBtn.addEventListener("click", () => applyLyricsVersionChoice(null));
+    }
+    lyricsVersionModal.addEventListener("click", (event) => {
+      if (event.target === lyricsVersionModal) {
+        lyricsVersionModal.close();
+      }
+    });
+  }
 
   if (resetPositionBtn) {
     resetPositionBtn.addEventListener("click", async () => {
@@ -292,9 +626,34 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const releaseNotes = [
     {
-      version: "0.2.1",
+      version: "0.3.0",
       date: "December 2026",
       tag: "Current",
+      sections: [
+        {
+          title: "What's New",
+          items: [
+            "Per-song lyric sync adjustments via right-click → Lyric Sync, Alt + Scroll on the overlay, and a Custom Song Offsets list in Settings.",
+            "Switch Lyrics Version picker to choose and remember alternative LRCLIB matches for the active song.",
+            "Automatic Windows Light and Dark taskbar theme adaptation, plus manual theme override in Settings.",
+            "Smooth horizontal scrolling (marquee) for long active lyric lines.",
+            "Auto-hide options when no media is playing or while watching fullscreen video and playing fullscreen games.",
+            "Show or hide album art, choose text alignment (Left, Center, or Right), enable click-through when locked, and configure preferred or ignored media apps in Settings.",
+          ],
+        },
+        {
+          title: "Fixes & Improvements",
+          items: [
+            "Fixed vertical clipping on letters with descenders such as g, y, p, q, and j.",
+            "Added automatic support for built-in timing offset tags in LRC lyrics.",
+          ],
+        },
+      ],
+    },
+    {
+      version: "0.2.1",
+      date: "December 2026",
+      tag: null,
       sections: [
         {
           title: "Fixes",
@@ -606,6 +965,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         document.getElementById("about-heading")?.scrollIntoView({ behavior: "smooth" });
       } else if (section === "changelog") {
         changelogModal?.showModal();
+      } else if (section === "lyrics-version") {
+        openLyricsVersionModal();
       } else if (section === "update") {
         if (latestUpdateInfo?.updateAvailable) {
           showUpdateModal(latestUpdateInfo);

@@ -1,9 +1,37 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+pub const MAX_TRACK_OFFSET_MS: i32 = 30_000;
+
 fn default_true() -> bool {
     true
+}
+
+fn default_theme_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_text_align() -> String {
+    "left".to_string()
+}
+
+fn normalize_app_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +55,84 @@ pub struct AppConfig {
     pub preferred_media_apps: Vec<String>,
     #[serde(default)]
     pub ignored_media_apps: Vec<String>,
+    #[serde(default)]
+    pub track_offsets: HashMap<String, i32>,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_true")]
+    pub marquee_long_lyrics: bool,
+    #[serde(default)]
+    pub auto_hide_when_idle: bool,
+    #[serde(default = "default_true")]
+    pub hide_in_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub show_album_art: bool,
+    #[serde(default = "default_text_align")]
+    pub text_align: String,
+    #[serde(default)]
+    pub click_through_when_locked: bool,
+    #[serde(default)]
+    pub track_lyrics_ids: HashMap<String, u64>,
+}
+
+impl AppConfig {
+    pub fn track_offset(&self, track_key: &str) -> i32 {
+        if track_key.is_empty() {
+            return 0;
+        }
+        self.track_offsets.get(track_key).copied().unwrap_or(0)
+    }
+
+    pub fn adjust_track_offset(&mut self, track_key: &str, delta_ms: i32) -> i32 {
+        if track_key.is_empty() {
+            return 0;
+        }
+        let next = self.track_offset(track_key).saturating_add(delta_ms);
+        self.set_track_offset(track_key, next)
+    }
+
+    pub fn set_track_offset(&mut self, track_key: &str, offset_ms: i32) -> i32 {
+        if track_key.is_empty() {
+            return 0;
+        }
+        let clamped = offset_ms.clamp(-MAX_TRACK_OFFSET_MS, MAX_TRACK_OFFSET_MS);
+        if clamped == 0 {
+            self.track_offsets.remove(track_key);
+        } else {
+            self.track_offsets.insert(track_key.to_string(), clamped);
+        }
+        clamped
+    }
+
+    pub fn reset_track_offset(&mut self, track_key: &str) {
+        if !track_key.is_empty() {
+            self.track_offsets.remove(track_key);
+        }
+    }
+
+    pub fn clear_all_track_offsets(&mut self) {
+        self.track_offsets.clear();
+    }
+
+    pub fn track_lyrics_id(&self, track_key: &str) -> Option<u64> {
+        if track_key.is_empty() {
+            return None;
+        }
+        self.track_lyrics_ids.get(track_key).copied()
+    }
+
+    pub fn set_track_lyrics_id(&mut self, track_key: &str, lrclib_id: u64) {
+        if !track_key.is_empty() {
+            self.track_lyrics_ids
+                .insert(track_key.to_string(), lrclib_id);
+        }
+    }
+
+    pub fn clear_track_lyrics_id(&mut self, track_key: &str) {
+        if !track_key.is_empty() {
+            self.track_lyrics_ids.remove(track_key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +146,15 @@ pub struct SettingsUpdate {
     pub always_on_top: Option<bool>,
     pub run_on_startup: Option<bool>,
     pub show_surrounding_lyrics: Option<bool>,
+    pub theme_mode: Option<String>,
+    pub marquee_long_lyrics: Option<bool>,
+    pub auto_hide_when_idle: Option<bool>,
+    pub hide_in_fullscreen: Option<bool>,
+    pub show_album_art: Option<bool>,
+    pub text_align: Option<String>,
+    pub click_through_when_locked: Option<bool>,
+    pub preferred_media_apps: Option<Vec<String>>,
+    pub ignored_media_apps: Option<Vec<String>>,
 }
 
 impl SettingsUpdate {
@@ -52,6 +167,16 @@ impl SettingsUpdate {
         }
         if self.font_size.is_some_and(|font_size| font_size < 1) {
             return Err("Font size must be at least 1 px.".into());
+        }
+        if let Some(ref mode) = self.theme_mode {
+            if !matches!(mode.as_str(), "auto" | "dark" | "light") {
+                return Err("Theme mode must be auto, dark, or light.".into());
+            }
+        }
+        if let Some(ref align) = self.text_align {
+            if !matches!(align.as_str(), "left" | "center" | "right") {
+                return Err("Text alignment must be left, center, or right.".into());
+            }
         }
 
         if let Some(width) = self.width {
@@ -78,6 +203,33 @@ impl SettingsUpdate {
         if let Some(show_surrounding_lyrics) = self.show_surrounding_lyrics {
             config.show_surrounding_lyrics = show_surrounding_lyrics;
         }
+        if let Some(ref mode) = self.theme_mode {
+            config.theme_mode = mode.clone();
+        }
+        if let Some(marquee) = self.marquee_long_lyrics {
+            config.marquee_long_lyrics = marquee;
+        }
+        if let Some(auto_hide) = self.auto_hide_when_idle {
+            config.auto_hide_when_idle = auto_hide;
+        }
+        if let Some(hide_fs) = self.hide_in_fullscreen {
+            config.hide_in_fullscreen = hide_fs;
+        }
+        if let Some(show_art) = self.show_album_art {
+            config.show_album_art = show_art;
+        }
+        if let Some(ref align) = self.text_align {
+            config.text_align = align.clone();
+        }
+        if let Some(click_through) = self.click_through_when_locked {
+            config.click_through_when_locked = click_through;
+        }
+        if let Some(ref preferred) = self.preferred_media_apps {
+            config.preferred_media_apps = normalize_app_list(preferred);
+        }
+        if let Some(ref ignored) = self.ignored_media_apps {
+            config.ignored_media_apps = normalize_app_list(ignored);
+        }
 
         Ok(())
     }
@@ -100,6 +252,15 @@ impl Default for AppConfig {
             show_surrounding_lyrics: true,
             preferred_media_apps: Vec::new(),
             ignored_media_apps: Vec::new(),
+            track_offsets: HashMap::new(),
+            theme_mode: default_theme_mode(),
+            marquee_long_lyrics: true,
+            auto_hide_when_idle: false,
+            hide_in_fullscreen: true,
+            show_album_art: true,
+            text_align: default_text_align(),
+            click_through_when_locked: false,
+            track_lyrics_ids: HashMap::new(),
         }
     }
 }
@@ -328,5 +489,91 @@ mod tests {
         .unwrap();
 
         assert!(!config.show_surrounding_lyrics);
+    }
+
+    #[test]
+    fn track_offsets_adjust_clamp_and_cleanup_zero() {
+        let mut config = AppConfig::default();
+        let key = "song:::artist";
+
+        assert_eq!(config.track_offset(key), 0);
+        assert_eq!(config.adjust_track_offset(key, -500), -500);
+        assert_eq!(config.track_offset(key), -500);
+
+        assert_eq!(config.adjust_track_offset(key, 500), 0);
+        assert!(!config.track_offsets.contains_key(key));
+
+        assert_eq!(
+            config.adjust_track_offset(key, 100_000),
+            MAX_TRACK_OFFSET_MS
+        );
+        assert_eq!(
+            config.adjust_track_offset(key, -200_000),
+            -MAX_TRACK_OFFSET_MS
+        );
+
+        config.reset_track_offset(key);
+        assert_eq!(config.track_offset(key), 0);
+        assert!(config.track_offsets.is_empty());
+
+        assert_eq!(config.set_track_offset("a:::b", -350), -350);
+        assert_eq!(config.set_track_offset("c:::d", 99_999), MAX_TRACK_OFFSET_MS);
+        assert_eq!(config.track_offsets.len(), 2);
+        assert_eq!(config.set_track_offset("a:::b", 0), 0);
+        assert_eq!(config.track_offsets.len(), 1);
+        config.clear_all_track_offsets();
+        assert!(config.track_offsets.is_empty());
+    }
+
+    #[test]
+    fn settings_update_validates_theme_align_and_cleans_media_lists() {
+        let mut config = AppConfig::default();
+
+        assert!(SettingsUpdate {
+            theme_mode: Some("neon".into()),
+            ..SettingsUpdate::default()
+        }
+        .apply_to(&mut config)
+        .is_err());
+
+        assert!(SettingsUpdate {
+            text_align: Some("justify".into()),
+            ..SettingsUpdate::default()
+        }
+        .apply_to(&mut config)
+        .is_err());
+
+        SettingsUpdate {
+            theme_mode: Some("light".into()),
+            text_align: Some("right".into()),
+            show_album_art: Some(false),
+            marquee_long_lyrics: Some(false),
+            auto_hide_when_idle: Some(true),
+            hide_in_fullscreen: Some(false),
+            click_through_when_locked: Some(true),
+            preferred_media_apps: Some(vec![" Spotify ".into(), "".into(), "spotify".into()]),
+            ignored_media_apps: Some(vec!["chrome".into(), " msedge ".into()]),
+            ..SettingsUpdate::default()
+        }
+        .apply_to(&mut config)
+        .unwrap();
+
+        assert_eq!(config.theme_mode, "light");
+        assert_eq!(config.text_align, "right");
+        assert!(!config.show_album_art);
+        assert!(!config.marquee_long_lyrics);
+        assert!(config.auto_hide_when_idle);
+        assert!(!config.hide_in_fullscreen);
+        assert!(config.click_through_when_locked);
+        assert_eq!(config.preferred_media_apps, vec!["Spotify".to_string()]);
+        assert_eq!(
+            config.ignored_media_apps,
+            vec!["chrome".to_string(), "msedge".to_string()]
+        );
+
+        config.set_track_lyrics_id("song:::artist", 42);
+        assert_eq!(config.track_lyrics_id("song:::artist"), Some(42));
+        config.clear_track_lyrics_id("song:::artist");
+        assert_eq!(config.track_lyrics_id("song:::artist"), None);
     }
 }

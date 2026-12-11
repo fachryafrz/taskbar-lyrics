@@ -4,13 +4,12 @@ Live lyrics on your taskbar for Windows, built with **Tauri v2 (Rust + Web Front
 
 ## Features
 
-- **Windows Media Session (GSMTC):** Real-time playback detection (Spotify, Apple Music, YouTube/browsers) with cover art extraction.
-- **Synchronized Lyrics:** Automatic fetching from LRCLIB with in-memory and local disk caching (`%LOCALAPPDATA%\TaskbarLyrics\lyrics_cache\`).
-- **LRC Sync Engine:** Millisecond-accurate timestamp interpolation with user offset adjustment.
-- **Taskbar Docking:** Native AppBar positioning next to the Windows taskbar without taking focus or stealing keyboard input (`WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `WS_EX_LAYERED`).
-- **System Tray & Context Menu:** Native menus to lock/unlock position, wrap lyrics, toggle always-on-top, open Settings, view Changelog, open About, clear cache, and reset position.
-- **Settings & About:** Dedicated Settings window with real-time overlay adjustments, version info, and in-app Release Notes dialog.
-- **Minimalist Web UI:** Clean, translucent Segoe UI design with smooth crossfading lyric transitions.
+- **Windows Media Session (GSMTC):** Real-time playback detection (Spotify, Apple Music, YouTube/browsers) with cover art extraction and configurable **Preferred** / **Ignored** media app filters.
+- **Synchronized Lyrics & Version Switching:** Automatic fetching from LRCLIB with in-memory and local disk caching (`%LOCALAPPDATA%\TaskbarLyrics\lyrics_cache\`), plus a **Switch Lyrics Version** picker to select and remember alternative LRCLIB matches per song.
+- **LRC Sync Engine & Per-Song Offset:** Millisecond-accurate timestamp interpolation, automatic LRC `[offset:...]` tag support, global sync offset in Settings, and quick per-song sync adjustments via right-click → **Lyric Sync** or **`Alt + Scroll`** on the overlay.
+- **Taskbar Docking & Smart Visibility:** Native AppBar positioning next to the Windows taskbar without taking focus (`WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `WS_EX_LAYERED`), automatic re-docking on DPI/display/Explorer changes, optional **click-through when locked** (`WS_EX_TRANSPARENT`), and **auto-hide** when idle or in fullscreen apps/games.
+- **Adaptive & Customizable Overlay:** Automatic Windows **Light / Dark taskbar** contrast adaptation, 2-line (active + next lyric) or single-line display, smooth slide-up transitions, **marquee auto-scroll** for long lines, optional album art toggle, and configurable text alignment (`Left` / `Center` / `Right`).
+- **System Tray, Context Menu & Settings:** Native menus and a dedicated Settings window with real-time adjustments, update checks, and in-app Release Notes.
 
 ## Project Structure
 

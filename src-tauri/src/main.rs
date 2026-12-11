@@ -8,12 +8,14 @@ mod ui;
 use crate::core::{
     fetch_latest_release, load_cached_update, AppConfig, ConfigManager, SettingsUpdate, UpdateInfo,
 };
-use crate::lyrics::{LyricsProvider, LyricsRequestManager, LyricsResult};
+use crate::lyrics::{
+    normalize_track_identifier, LyricsCandidate, LyricsProvider, LyricsRequestManager, LyricsResult,
+};
 use crate::media::{MediaSessionWorker, MediaUpdatePayload};
 use crate::ui::TaskbarManager;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItemBuilder, ContextMenu, MenuBuilder, MenuItemBuilder};
+use tauri::menu::{CheckMenuItemBuilder, ContextMenu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
@@ -28,6 +30,9 @@ static WINEVENT_HOOK: AtomicIsize = AtomicIsize::new(0);
 static ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(true);
 #[cfg(target_os = "windows")]
 static TOPMOST_CHECK_PENDING: AtomicBool = AtomicBool::new(false);
+static HAS_ACTIVE_MEDIA: AtomicBool = AtomicBool::new(false);
+static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static OVERLAY_SHOWN: AtomicBool = AtomicBool::new(false);
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
@@ -207,15 +212,170 @@ fn get_current_media(
 }
 
 #[tauri::command]
+fn get_taskbar_theme(config: tauri::State<Arc<Mutex<AppConfig>>>) -> &'static str {
+    let mode = config
+        .lock()
+        .map(|cfg| cfg.theme_mode.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    resolve_theme(&mode)
+}
+
+fn resolve_theme(theme_mode: &str) -> &'static str {
+    match theme_mode {
+        "light" => "light",
+        "dark" => "dark",
+        _ => {
+            #[cfg(target_os = "windows")]
+            {
+                if TaskbarManager::is_light_taskbar() {
+                    "light"
+                } else {
+                    "dark"
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                "dark"
+            }
+        }
+    }
+}
+
+fn sync_overlay_visibility(app: &tauri::AppHandle, cfg: &AppConfig) {
+    let has_media = HAS_ACTIVE_MEDIA.load(Ordering::Relaxed);
+    let is_fullscreen = IS_FULLSCREEN.load(Ordering::Relaxed);
+    let should_show = cfg.visible
+        && !(cfg.auto_hide_when_idle && !has_media)
+        && !(cfg.hide_in_fullscreen && is_fullscreen);
+
+    let was_shown = OVERLAY_SHOWN.swap(should_show, Ordering::AcqRel);
+    if should_show == was_shown {
+        return;
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        if should_show {
+            let _ = window.show();
+            apply_win32_window_styles(&window, cfg.locked && cfg.click_through_when_locked);
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = window.hwnd() {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+                TaskbarManager::ensure_topmost(hwnd, cfg.always_on_top);
+            }
+        } else {
+            let _ = window.hide();
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricsVersionsResponse {
+    track_key: String,
+    track_label: String,
+    selected_id: Option<u64>,
+    candidates: Vec<LyricsCandidate>,
+}
+
+#[tauri::command]
+async fn search_lyrics_versions(
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    media_worker: tauri::State<'_, Arc<MediaSessionWorker>>,
+    provider: tauri::State<'_, Arc<LyricsProvider>>,
+) -> Result<LyricsVersionsResponse, String> {
+    let snap = media_worker.current_snapshot();
+    if !snap.has_media || snap.title.trim().is_empty() {
+        return Err("Play a song first to switch lyrics versions.".into());
+    }
+
+    let normalized = normalize_track_identifier(&snap.title, &snap.artist);
+    let selected_id = config_state
+        .lock()
+        .ok()
+        .and_then(|cfg| cfg.track_lyrics_id(&normalized.key));
+    let track_label = if normalized.clean_artist.is_empty() {
+        normalized.clean_title.clone()
+    } else {
+        format!("{} - {}", normalized.clean_title, normalized.clean_artist)
+    };
+
+    let candidates = provider
+        .search_candidates(&snap.title, &snap.artist, snap.duration_ms)
+        .await?;
+
+    Ok(LyricsVersionsResponse {
+        track_key: normalized.key,
+        track_label,
+        selected_id,
+        candidates,
+    })
+}
+
+#[tauri::command]
+async fn select_lyrics_version(
+    track_key: String,
+    lrclib_id: Option<u64>,
+    app: tauri::AppHandle,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    media_worker: tauri::State<'_, Arc<MediaSessionWorker>>,
+    provider: tauri::State<'_, Arc<LyricsProvider>>,
+) -> Result<LyricsResult, String> {
+    if track_key.trim().is_empty() {
+        return Err("Track key is required.".into());
+    }
+
+    let result = if let Some(id) = lrclib_id {
+        provider.fetch_by_id(&track_key, id).await?
+    } else {
+        let snap = media_worker.current_snapshot();
+        if !snap.has_media || snap.title.trim().is_empty() {
+            return Err("No active track to reload.".into());
+        }
+        provider
+            .fetch(
+                &snap.title,
+                &snap.artist,
+                &snap.album,
+                snap.duration_ms,
+                snap.isrc.as_deref(),
+            )
+            .await
+    };
+
+    let updated = {
+        let mut cfg = config_state
+            .lock()
+            .map_err(|_| "Configuration is unavailable.".to_string())?;
+        if let Some(id) = lrclib_id {
+            cfg.set_track_lyrics_id(&track_key, id);
+        } else {
+            cfg.clear_track_lyrics_id(&track_key);
+        }
+        ConfigManager::save(&cfg);
+        cfg.clone()
+    };
+
+    let _ = app.emit("config-updated", updated);
+    let _ = app.emit("lyrics-version-changed", result.clone());
+    Ok(result)
+}
+
+#[tauri::command]
 async fn fetch_lyrics(
     title: String,
     artist: String,
     album: String,
     duration_ms: u64,
     isrc: Option<String>,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
     provider: tauri::State<'_, Arc<LyricsProvider>>,
     request_manager: tauri::State<'_, Arc<LyricsRequestManager>>,
 ) -> Result<Option<LyricsResult>, String> {
+    let normalized = normalize_track_identifier(&title, &artist);
+    let preferred_id = config_state
+        .lock()
+        .ok()
+        .and_then(|cfg| cfg.track_lyrics_id(&normalized.key));
     Ok(request_manager
         .fetch_latest(
             Arc::clone(&provider),
@@ -224,6 +384,7 @@ async fn fetch_lyrics(
             album,
             duration_ms,
             isrc,
+            preferred_id,
         )
         .await)
 }
@@ -256,14 +417,201 @@ fn save_window_position(
     Ok(())
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackOffsetPayload {
+    track_key: String,
+    offset_ms: i32,
+}
+
+fn active_track_key(media_worker: &MediaSessionWorker) -> Option<String> {
+    let snap = media_worker.current_snapshot();
+    if !snap.has_media || snap.title.trim().is_empty() {
+        return None;
+    }
+    Some(normalize_track_identifier(&snap.title, &snap.artist).key)
+}
+
+fn build_lyric_sync_submenu(
+    app: &tauri::AppHandle,
+    config: &AppConfig,
+    track_key: Option<&str>,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+    let has_track = track_key.is_some();
+    let current_offset = track_key.map(|k| config.track_offset(k)).unwrap_or(0);
+    let label = if has_track && current_offset != 0 {
+        format!("Lyric Sync ({:+} ms)", current_offset)
+    } else {
+        "Lyric Sync".to_string()
+    };
+
+    let delay_500 = MenuItemBuilder::with_id("sync_minus_500", "Delay Lyrics (-500 ms)")
+        .enabled(has_track)
+        .build(app)?;
+    let delay_200 = MenuItemBuilder::with_id("sync_minus_200", "Delay Lyrics (-200 ms)")
+        .enabled(has_track)
+        .build(app)?;
+    let advance_200 = MenuItemBuilder::with_id("sync_plus_200", "Advance Lyrics (+200 ms)")
+        .enabled(has_track)
+        .build(app)?;
+    let advance_500 = MenuItemBuilder::with_id("sync_plus_500", "Advance Lyrics (+500 ms)")
+        .enabled(has_track)
+        .build(app)?;
+    let reset_sync = MenuItemBuilder::with_id("sync_reset", "Reset Track Sync (0 ms)")
+        .enabled(has_track && current_offset != 0)
+        .build(app)?;
+
+    SubmenuBuilder::with_id(app, "lyric_sync_menu", label)
+        .item(&delay_500)
+        .item(&delay_200)
+        .item(&advance_200)
+        .item(&advance_500)
+        .separator()
+        .item(&reset_sync)
+        .build()
+}
+
+fn apply_track_offset_change(
+    app: &tauri::AppHandle,
+    config_state: &Arc<Mutex<AppConfig>>,
+    media_worker: &MediaSessionWorker,
+    update_state: &Arc<Mutex<Option<UpdateInfo>>>,
+    tray_menu_checks: &Arc<Mutex<Option<TrayMenuChecks>>>,
+    delta_ms: Option<i32>,
+) -> Result<TrackOffsetPayload, String> {
+    let Some(track_key) = active_track_key(media_worker) else {
+        return Err("No active track to sync.".into());
+    };
+
+    let (updated, offset_ms) = {
+        let mut cfg = config_state
+            .lock()
+            .map_err(|_| "Configuration is unavailable.".to_string())?;
+        let next_offset = match delta_ms {
+            Some(delta) => cfg.adjust_track_offset(&track_key, delta),
+            None => {
+                cfg.reset_track_offset(&track_key);
+                0
+            }
+        };
+        ConfigManager::save(&cfg);
+        (cfg.clone(), next_offset)
+    };
+
+    let payload = TrackOffsetPayload {
+        track_key,
+        offset_ms,
+    };
+
+    update_tray_menu(app, config_state, update_state, tray_menu_checks);
+    let _ = app.emit("config-updated", updated);
+    let _ = app.emit("track-offset-changed", payload.clone());
+
+    Ok(payload)
+}
+
+#[tauri::command]
+fn adjust_track_offset(
+    delta_ms: i32,
+    app: tauri::AppHandle,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    media_worker: tauri::State<'_, Arc<MediaSessionWorker>>,
+    update_state: tauri::State<'_, Arc<Mutex<Option<UpdateInfo>>>>,
+    tray_menu_checks: tauri::State<'_, Arc<Mutex<Option<TrayMenuChecks>>>>,
+) -> Result<TrackOffsetPayload, String> {
+    apply_track_offset_change(
+        &app,
+        &config_state,
+        &media_worker,
+        &update_state,
+        &tray_menu_checks,
+        Some(delta_ms),
+    )
+}
+
+#[tauri::command]
+fn reset_track_offset(
+    app: tauri::AppHandle,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    media_worker: tauri::State<'_, Arc<MediaSessionWorker>>,
+    update_state: tauri::State<'_, Arc<Mutex<Option<UpdateInfo>>>>,
+    tray_menu_checks: tauri::State<'_, Arc<Mutex<Option<TrayMenuChecks>>>>,
+) -> Result<TrackOffsetPayload, String> {
+    apply_track_offset_change(
+        &app,
+        &config_state,
+        &media_worker,
+        &update_state,
+        &tray_menu_checks,
+        None,
+    )
+}
+
+#[tauri::command]
+fn set_track_offset(
+    track_key: String,
+    offset_ms: i32,
+    app: tauri::AppHandle,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    update_state: tauri::State<'_, Arc<Mutex<Option<UpdateInfo>>>>,
+    tray_menu_checks: tauri::State<'_, Arc<Mutex<Option<TrayMenuChecks>>>>,
+) -> Result<AppConfig, String> {
+    if track_key.trim().is_empty() {
+        return Err("Track key is required.".into());
+    }
+
+    let (updated, saved_offset) = {
+        let mut cfg = config_state
+            .lock()
+            .map_err(|_| "Configuration is unavailable.".to_string())?;
+        let saved = cfg.set_track_offset(&track_key, offset_ms);
+        ConfigManager::save(&cfg);
+        (cfg.clone(), saved)
+    };
+
+    update_tray_menu(&app, &config_state, &update_state, &tray_menu_checks);
+    let _ = app.emit("config-updated", updated.clone());
+    let _ = app.emit(
+        "track-offset-changed",
+        TrackOffsetPayload {
+            track_key,
+            offset_ms: saved_offset,
+        },
+    );
+    Ok(updated)
+}
+
+#[tauri::command]
+fn clear_all_track_offsets(
+    app: tauri::AppHandle,
+    config_state: tauri::State<'_, Arc<Mutex<AppConfig>>>,
+    update_state: tauri::State<'_, Arc<Mutex<Option<UpdateInfo>>>>,
+    tray_menu_checks: tauri::State<'_, Arc<Mutex<Option<TrayMenuChecks>>>>,
+) -> Result<AppConfig, String> {
+    let updated = {
+        let mut cfg = config_state
+            .lock()
+            .map_err(|_| "Configuration is unavailable.".to_string())?;
+        cfg.clear_all_track_offsets();
+        ConfigManager::save(&cfg);
+        cfg.clone()
+    };
+
+    update_tray_menu(&app, &config_state, &update_state, &tray_menu_checks);
+    let _ = app.emit("config-updated", updated.clone());
+    Ok(updated)
+}
+
 #[tauri::command]
 fn show_context_menu(
     app: tauri::AppHandle,
     config_state: tauri::State<Arc<Mutex<AppConfig>>>,
+    media_worker: tauri::State<Arc<MediaSessionWorker>>,
     update_state: tauri::State<Arc<Mutex<Option<UpdateInfo>>>>,
 ) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
         let cfg = config_state.lock().unwrap();
+        let current_key = active_track_key(&media_worker);
         let mut menu_builder = MenuBuilder::new(&app);
 
         let update_item_opt = if let Some(info) = update_state.lock().unwrap().as_ref() {
@@ -306,6 +654,13 @@ fn show_context_menu(
             .checked(cfg.run_on_startup)
             .build(&app)
             .map_err(|e| e.to_string())?;
+        let sync_submenu = build_lyric_sync_submenu(&app, &cfg, current_key.as_deref())
+            .map_err(|e| e.to_string())?;
+        let switch_version_item =
+            MenuItemBuilder::with_id("switch_lyrics_version", "Switch Lyrics Version...")
+                .enabled(current_key.is_some())
+                .build(&app)
+                .map_err(|e| e.to_string())?;
         let settings_item = MenuItemBuilder::with_id("settings", "Settings")
             .build(&app)
             .map_err(|e| e.to_string())?;
@@ -325,6 +680,9 @@ fn show_context_menu(
             .item(&surrounding_item)
             .item(&aot_item)
             .item(&autostart_item)
+            .separator()
+            .item(&sync_submenu)
+            .item(&switch_version_item)
             .separator()
             .item(&settings_item)
             .item(&changelog_item)
@@ -451,7 +809,7 @@ fn reposition_overlay_window(app: &tauri::AppHandle, cfg: &AppConfig) {
             bounds.height.max(1) as u32,
         ));
         let _ = window.set_always_on_top(cfg.always_on_top);
-        apply_win32_window_styles(&window, cfg.locked);
+        apply_win32_window_styles(&window, cfg.locked && cfg.click_through_when_locked);
 
         #[cfg(target_os = "windows")]
         if let Ok(hwnd) = window.hwnd() {
@@ -510,13 +868,15 @@ fn apply_settings(
     ALWAYS_ON_TOP.store(updated.always_on_top, Ordering::Relaxed);
 
     reposition_overlay_window(&app, &updated);
+    sync_overlay_visibility(&app, &updated);
 
     sync_tray_menu_checks(&tray_menu_checks, &updated);
+    let _ = app.emit("theme-changed", resolve_theme(&updated.theme_mode));
     let _ = app.emit("config-updated", updated.clone());
     Ok(updated)
 }
 
-fn apply_win32_window_styles(window: &tauri::WebviewWindow, _locked: bool) {
+fn apply_win32_window_styles(window: &tauri::WebviewWindow, click_through: bool) {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::HWND;
@@ -526,6 +886,7 @@ fn apply_win32_window_styles(window: &tauri::WebviewWindow, _locked: bool) {
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, GWL_EXSTYLE,
             HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             WS_EX_APPWINDOW, WS_EX_COMPOSITED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT,
         };
         use windows::core::w;
 
@@ -537,11 +898,17 @@ fn apply_win32_window_styles(window: &tauri::WebviewWindow, _locked: bool) {
 
                 // Strip WS_EX_APPWINDOW and ensure WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_COMPOSITED
                 let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_style = (cur_style & !(WS_EX_APPWINDOW.0 as isize))
+                let mut new_style = (cur_style & !(WS_EX_APPWINDOW.0 as isize))
                     | (WS_EX_TOOLWINDOW.0 as isize)
                     | (WS_EX_NOACTIVATE.0 as isize)
                     | (WS_EX_LAYERED.0 as isize)
                     | (WS_EX_COMPOSITED.0 as isize);
+
+                if click_through {
+                    new_style |= WS_EX_TRANSPARENT.0 as isize;
+                } else {
+                    new_style &= !(WS_EX_TRANSPARENT.0 as isize);
+                }
 
                 if new_style != cur_style {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
@@ -572,6 +939,7 @@ fn build_tray_menu(
     app: &tauri::AppHandle,
     config: &AppConfig,
     update_info: Option<&UpdateInfo>,
+    track_key: Option<&str>,
 ) -> tauri::Result<(tauri::menu::Menu<tauri::Wry>, TrayMenuChecks)> {
     let mut menu_builder = MenuBuilder::new(app);
 
@@ -602,6 +970,11 @@ fn build_tray_menu(
     let autostart_item = CheckMenuItemBuilder::with_id("run_on_startup", "Run on Startup")
         .checked(config.run_on_startup)
         .build(app)?;
+    let sync_submenu = build_lyric_sync_submenu(app, config, track_key)?;
+    let switch_version_item =
+        MenuItemBuilder::with_id("switch_lyrics_version", "Switch Lyrics Version...")
+            .enabled(track_key.is_some())
+            .build(app)?;
     let settings_item = MenuItemBuilder::with_id("settings", "Settings").build(app)?;
     let changelog_item = MenuItemBuilder::with_id("changelog", "Changelog").build(app)?;
     let about_item = MenuItemBuilder::with_id("about", "About").build(app)?;
@@ -619,6 +992,9 @@ fn build_tray_menu(
         .item(&surrounding_item)
         .item(&aot_item)
         .item(&autostart_item)
+        .separator()
+        .item(&sync_submenu)
+        .item(&switch_version_item)
         .separator()
         .item(&settings_item)
         .item(&changelog_item)
@@ -638,7 +1014,12 @@ fn update_tray_menu(
 ) {
     let cfg = config_state.lock().unwrap().clone();
     let update_guard = update_state.lock().unwrap();
-    if let Ok((new_menu, new_checks)) = build_tray_menu(app, &cfg, update_guard.as_ref()) {
+    let current_key = app
+        .try_state::<Arc<MediaSessionWorker>>()
+        .and_then(|worker| active_track_key(&worker));
+    if let Ok((new_menu, new_checks)) =
+        build_tray_menu(app, &cfg, update_guard.as_ref(), current_key.as_deref())
+    {
         if let Ok(mut checks) = tray_menu_checks.lock() {
             *checks = Some(new_checks);
         }
@@ -686,6 +1067,37 @@ fn handle_menu_action(
         open_settings_window(app, Some("changelog"));
         return;
     }
+    if id == "switch_lyrics_version" {
+        open_settings_window(app, Some("lyrics-version"));
+        return;
+    }
+
+    if matches!(
+        id,
+        "sync_minus_500" | "sync_minus_200" | "sync_plus_200" | "sync_plus_500" | "sync_reset"
+    ) {
+        let delta_ms = match id {
+            "sync_minus_500" => Some(-500),
+            "sync_minus_200" => Some(-200),
+            "sync_plus_200" => Some(200),
+            "sync_plus_500" => Some(500),
+            _ => None,
+        };
+        if let (Some(media_worker), Some(update_state)) = (
+            app.try_state::<Arc<MediaSessionWorker>>(),
+            app.try_state::<Arc<Mutex<Option<UpdateInfo>>>>(),
+        ) {
+            let _ = apply_track_offset_change(
+                app,
+                config_state,
+                &media_worker,
+                &update_state,
+                tray_menu_checks,
+                delta_ms,
+            );
+        }
+        return;
+    }
 
     let mut cfg = config_state.lock().unwrap();
     let window = app.get_webview_window("main");
@@ -695,7 +1107,7 @@ fn handle_menu_action(
             cfg.locked = !cfg.locked;
             ConfigManager::save(&cfg);
             if let Some(w) = window {
-                apply_win32_window_styles(&w, cfg.locked);
+                apply_win32_window_styles(&w, cfg.locked && cfg.click_through_when_locked);
             }
             let _ = app.emit("config-updated", cfg.clone());
         }
@@ -813,13 +1225,20 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_taskbar_theme,
             get_app_info,
             get_update_info,
             check_for_updates,
             open_in_browser,
             get_current_media,
             fetch_lyrics,
+            search_lyrics_versions,
+            select_lyrics_version,
             apply_settings,
+            adjust_track_offset,
+            reset_track_offset,
+            set_track_offset,
+            clear_all_track_offsets,
             move_window_by,
             save_window_position,
             show_context_menu,
@@ -849,7 +1268,10 @@ fn main() {
             ));
             let _ = window.set_always_on_top(config_for_setup.always_on_top);
 
-            apply_win32_window_styles(&window, config_for_setup.locked);
+            apply_win32_window_styles(
+                &window,
+                config_for_setup.locked && config_for_setup.click_through_when_locked,
+            );
 
             #[cfg(target_os = "windows")]
             if let Ok(hwnd) = window.hwnd() {
@@ -877,51 +1299,90 @@ fn main() {
                 }
 
                 let z_order_app = app.handle().clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    if APP_EXITING.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !ALWAYS_ON_TOP.load(Ordering::Relaxed)
-                        || TOPMOST_CHECK_PENDING.swap(true, Ordering::AcqRel)
-                    {
-                        continue;
-                    }
-                    let posted = z_order_app.run_on_main_thread(|| {
-                        let raw = OVERLAY_HWND.load(Ordering::Relaxed);
-                        if raw != 0 && ALWAYS_ON_TOP.load(Ordering::Relaxed) {
-                            let overlay = windows::Win32::Foundation::HWND(raw as *mut _);
-                            TaskbarManager::ensure_topmost(overlay, true);
+                let z_order_cfg = Arc::clone(&config_state_for_system);
+                std::thread::spawn(move || {
+                    let mut tick: u32 = 0;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        if APP_EXITING.load(Ordering::Acquire) {
+                            break;
                         }
-                        TOPMOST_CHECK_PENDING.store(false, Ordering::Release);
-                    });
-                    if posted.is_err() {
-                        TOPMOST_CHECK_PENDING.store(false, Ordering::Release);
-                        break;
+
+                        tick = tick.wrapping_add(1);
+                        if tick % 3 == 0 {
+                            let fs_now = TaskbarManager::is_fullscreen_active();
+                            let prev_fs = IS_FULLSCREEN.swap(fs_now, Ordering::AcqRel);
+                            if fs_now != prev_fs {
+                                let app_handle = z_order_app.clone();
+                                let cfg_arc = Arc::clone(&z_order_cfg);
+                                let _ = z_order_app.run_on_main_thread(move || {
+                                    if let Ok(cfg) = cfg_arc.lock() {
+                                        let snapshot = cfg.clone();
+                                        drop(cfg);
+                                        sync_overlay_visibility(&app_handle, &snapshot);
+                                    }
+                                });
+                            }
+                        }
+
+                        if !ALWAYS_ON_TOP.load(Ordering::Relaxed)
+                            || !OVERLAY_SHOWN.load(Ordering::Relaxed)
+                            || TOPMOST_CHECK_PENDING.swap(true, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        let posted = z_order_app.run_on_main_thread(|| {
+                            let raw = OVERLAY_HWND.load(Ordering::Relaxed);
+                            if raw != 0
+                                && ALWAYS_ON_TOP.load(Ordering::Relaxed)
+                                && OVERLAY_SHOWN.load(Ordering::Relaxed)
+                            {
+                                let overlay = windows::Win32::Foundation::HWND(raw as *mut _);
+                                TaskbarManager::ensure_topmost(overlay, true);
+                            }
+                            TOPMOST_CHECK_PENDING.store(false, Ordering::Release);
+                        });
+                        if posted.is_err() {
+                            TOPMOST_CHECK_PENDING.store(false, Ordering::Release);
+                            break;
+                        }
                     }
                 });
             }
 
-            // Listen for Explorer restarts, display/workarea changes, and sleep/resume
+            // Listen for Explorer restarts, display/workarea changes, theme changes, and sleep/resume
             let system_app = app.handle().clone();
             let system_cfg_state = Arc::clone(&config_state_for_system);
-            TaskbarManager::start_system_event_listener(move || {
-                if APP_EXITING.load(Ordering::Acquire) {
-                    return;
-                }
-                let app_handle = system_app.clone();
-                let cfg_state = Arc::clone(&system_cfg_state);
-                let _ = system_app.run_on_main_thread(move || {
-                    if let Ok(cfg) = cfg_state.lock() {
-                        let snapshot = cfg.clone();
-                        drop(cfg);
-                        reposition_overlay_window(&app_handle, &snapshot);
+            let theme_app = app.handle().clone();
+            let theme_cfg_state = Arc::clone(&config_state_for_system);
+            TaskbarManager::start_system_event_listener(
+                move || {
+                    if APP_EXITING.load(Ordering::Acquire) {
+                        return;
                     }
-                });
-            });
+                    let app_handle = system_app.clone();
+                    let cfg_state = Arc::clone(&system_cfg_state);
+                    let _ = system_app.run_on_main_thread(move || {
+                        if let Ok(cfg) = cfg_state.lock() {
+                            let snapshot = cfg.clone();
+                            drop(cfg);
+                            reposition_overlay_window(&app_handle, &snapshot);
+                        }
+                    });
+                },
+                move || {
+                    if APP_EXITING.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mode = theme_cfg_state
+                        .lock()
+                        .map(|cfg| cfg.theme_mode.clone())
+                        .unwrap_or_else(|_| "auto".to_string());
+                    let _ = theme_app.emit("theme-changed", resolve_theme(&mode));
+                },
+            );
 
-            let _ = window.show();
-            apply_win32_window_styles(&window, config_for_setup.locked);
+            sync_overlay_visibility(app.handle(), &config_for_setup);
 
             // Synchronize autostart on application startup
             let autolaunch = app.autolaunch();
@@ -930,8 +1391,12 @@ fn main() {
             }
 
             // Setup System Tray
-            let (tray_menu, check_items) =
-                build_tray_menu(app.handle(), &config_for_setup, initial_update_for_setup.as_ref())?;
+            let (tray_menu, check_items) = build_tray_menu(
+                app.handle(),
+                &config_for_setup,
+                initial_update_for_setup.as_ref(),
+                None,
+            )?;
             if let Ok(mut checks) = tray_menu_checks_for_setup.lock() {
                 *checks = Some(check_items);
             }
@@ -983,7 +1448,47 @@ fn main() {
 
             // Start Media Session Worker
             let app_handle = app.handle().clone();
+            let config_for_media_tray = Arc::clone(&config_state_for_tray);
+            let update_for_media_tray = Arc::clone(&update_state_for_setup);
+            let checks_for_media_tray = Arc::clone(&tray_menu_checks_for_setup);
+            let last_tray_track_key = Arc::new(Mutex::new(None::<String>));
             worker_for_run.start(config_state_for_worker, move |payload| {
+                let has_valid_media = payload.has_media && !payload.title.trim().is_empty();
+                let prev_media = HAS_ACTIVE_MEDIA.swap(has_valid_media, Ordering::AcqRel);
+                if has_valid_media != prev_media {
+                    if let Ok(cfg) = config_for_media_tray.lock() {
+                        let snapshot = cfg.clone();
+                        drop(cfg);
+                        sync_overlay_visibility(&app_handle, &snapshot);
+                    }
+                }
+
+                let next_key = if has_valid_media {
+                    Some(normalize_track_identifier(&payload.title, &payload.artist).key)
+                } else {
+                    None
+                };
+
+                let track_changed = if let Ok(mut guard) = last_tray_track_key.lock() {
+                    if *guard != next_key {
+                        *guard = next_key;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if track_changed {
+                    update_tray_menu(
+                        &app_handle,
+                        &config_for_media_tray,
+                        &update_for_media_tray,
+                        &checks_for_media_tray,
+                    );
+                }
+
                 let _ = app_handle.emit("media-update", payload);
             });
 

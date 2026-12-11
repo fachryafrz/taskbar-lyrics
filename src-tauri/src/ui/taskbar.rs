@@ -6,9 +6,11 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, APPBARDATA, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS,
+    SHAppBarMessage, SHQueryUserNotificationState, APPBARDATA, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT,
+    ABE_TOP, ABM_GETTASKBARPOS, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -25,6 +27,7 @@ static SYSTEM_LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static REPOSITION_GEN: AtomicU64 = AtomicU64::new(0);
 static REPOSITION_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static THEME_CHANGE_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WidgetBounds {
@@ -83,9 +86,24 @@ unsafe extern "system" fn system_event_wnd_proc(
     let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     let is_taskbar_created = taskbar_created != 0 && msg == taskbar_created;
     let is_workarea_change = msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize;
+    let is_theme_change = msg == WM_SETTINGCHANGE && lparam.0 != 0 && {
+        let ptr = lparam.0 as *const u16;
+        let mut len = 0usize;
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        String::from_utf16_lossy(slice) == "ImmersiveColorSet"
+    };
     let is_power_resume = msg == WM_POWERBROADCAST
         && (wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
             || wparam.0 == PBT_APMRESUMESUSPEND as usize);
+
+    if is_theme_change {
+        if let Some(cb) = THEME_CHANGE_CALLBACK.get() {
+            cb();
+        }
+    }
 
     if is_taskbar_created || msg == WM_DISPLAYCHANGE || is_workarea_change || is_power_resume {
         schedule_reposition();
@@ -103,6 +121,34 @@ unsafe extern "system" fn system_event_wnd_proc(
 pub struct TaskbarManager;
 
 impl TaskbarManager {
+    pub fn is_light_taskbar() -> bool {
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("SystemUsesLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut std::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        status.is_ok() && value == 1
+    }
+
+    pub fn is_fullscreen_active() -> bool {
+        match unsafe { SHQueryUserNotificationState() } {
+            Ok(state) => {
+                state == QUNS_BUSY
+                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_PRESENTATION_MODE
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn taskbar_window() -> Option<HWND> {
         let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
         if hwnd.0.is_null() {
@@ -304,11 +350,13 @@ impl TaskbarManager {
         }
     }
 
-    pub fn start_system_event_listener<F>(on_reposition: F)
+    pub fn start_system_event_listener<F, T>(on_reposition: F, on_theme_change: T)
     where
         F: Fn() + Send + Sync + 'static,
+        T: Fn() + Send + Sync + 'static,
     {
         let _ = REPOSITION_CALLBACK.set(Arc::new(on_reposition));
+        let _ = THEME_CHANGE_CALLBACK.set(Arc::new(on_theme_change));
 
         std::thread::spawn(|| unsafe {
             let registered = RegisterWindowMessageW(w!("TaskbarCreated"));

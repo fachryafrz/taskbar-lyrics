@@ -22,8 +22,26 @@ fn parse_timestamp(token: &str) -> Option<u64> {
     Some(millis)
 }
 
+fn parse_offset_tag(token: &str) -> Option<i64> {
+    let colon = token.find(':')?;
+    let key = token[..colon].trim();
+    if !key.eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    token[colon + 1..].trim().parse::<i64>().ok()
+}
+
+fn apply_lrc_offset(timestamp_ms: u64, offset_ms: i64) -> u64 {
+    if offset_ms >= 0 {
+        timestamp_ms.saturating_sub(offset_ms as u64)
+    } else {
+        timestamp_ms.saturating_add(offset_ms.unsigned_abs())
+    }
+}
+
 pub fn parse_lrc(source: &str) -> Vec<TimedLine> {
     let mut lines = Vec::new();
+    let mut lrc_offset_ms: i64 = 0;
 
     for raw_line in source.lines() {
         let trimmed = raw_line.trim_end_matches(['\r', '\n']);
@@ -37,6 +55,8 @@ pub fn parse_lrc(source: &str) -> Vec<TimedLine> {
                 let token = &trimmed[cursor + 1..close_idx];
                 if let Some(ts) = parse_timestamp(token) {
                     timestamps.push(ts);
+                } else if let Some(offset) = parse_offset_tag(token) {
+                    lrc_offset_ms = offset;
                 }
                 cursor = close_idx + 1;
             } else {
@@ -54,6 +74,12 @@ pub fn parse_lrc(source: &str) -> Vec<TimedLine> {
                 timestamp_ms: ts,
                 text: text.clone(),
             });
+        }
+    }
+
+    if lrc_offset_ms != 0 {
+        for line in &mut lines {
+            line.timestamp_ms = apply_lrc_offset(line.timestamp_ms, lrc_offset_ms);
         }
     }
 
@@ -85,5 +111,22 @@ mod tests {
         assert_eq!(parsed[1].timestamp_ms, 20000);
         assert_eq!(parsed[0].text, "Chorus line");
         assert_eq!(parsed[1].text, "Chorus line");
+    }
+
+    #[test]
+    fn test_parse_lrc_positive_offset_shifts_earlier_and_clamps_to_zero() {
+        let lrc = "[offset:+500]\n[00:00.20]Intro\n[00:10.00]Verse\n";
+        let parsed = parse_lrc(lrc);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].timestamp_ms, 0);
+        assert_eq!(parsed[1].timestamp_ms, 9500);
+    }
+
+    #[test]
+    fn test_parse_lrc_negative_offset_shifts_later() {
+        let lrc = "[OFFSET: -750]\n[00:10.00]Verse\n";
+        let parsed = parse_lrc(lrc);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].timestamp_ms, 10750);
     }
 }

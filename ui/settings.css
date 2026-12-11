@@ -44,7 +44,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -130,7 +131,9 @@ input {
   font-weight: 400;
 }
 
-.field input[type="number"] {
+.field input[type="number"],
+.field input[type="text"],
+.field select {
   width: 100%;
   min-height: 34px;
   padding: 5px 10px;
@@ -140,11 +143,15 @@ input {
   color: var(--text);
 }
 
-.field input[type="number"]:hover {
+.field input[type="number"]:hover,
+.field input[type="text"]:hover,
+.field select:hover {
   border-color: var(--field-border-hover);
 }
 
 .field input[type="number"]:focus-visible,
+.field input[type="text"]:focus-visible,
+.field select:focus-visible,
 .check-row input:focus-visible,
 .apply-button:focus-visible,
 .retry-button:focus-visible {
@@ -699,4 +706,111 @@ input {
     --btn-hover-bg: rgba(255, 255, 255, 0.08);
     --border-subtle: rgba(255, 255, 255, 0.1);
   }
+}
+
+.version-status-text {
+  margin: 8px 0;
+  color: var(--muted-text);
+}
+
+.version-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.version-candidate-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--field-background);
+}
+
+.version-candidate-item.is-selected {
+  border-color: var(--accent);
+}
+
+.version-candidate-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.version-candidate-info strong {
+  display: block;
+  font-size: 13px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.section-header-row h2 {
+  margin: 0;
+}
+
+.track-offsets-card {
+  padding: 6px 12px;
+}
+
+.track-offsets-empty {
+  margin: 8px 2px;
+  color: var(--muted-text);
+  font-size: 12px;
+}
+
+.track-offset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 2px;
+}
+
+.track-offset-row + .track-offset-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.track-offset-label {
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-offset-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.track-offset-input {
+  width: 84px;
+  min-height: 30px;
+  padding: 3px 8px;
+  border: 1px solid var(--field-border);
+  border-radius: 4px;
+  background: var(--field-background);
+  color: var(--text);
+  text-align: right;
+}
+
+.track-offset-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }

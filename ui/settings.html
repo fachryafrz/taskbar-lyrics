@@ -41,16 +41,43 @@
             </div>
 
             <div class="field">
-              <label for="lyric-offset">Lyric sync offset <span class="unit">ms</span></label>
+              <label for="lyric-offset">Global lyric sync offset <span class="unit">ms</span></label>
               <input id="lyric-offset" name="lyricOffsetMilliseconds" type="number" min="-2147483648" max="2147483647" step="1" required aria-describedby="lyric-offset-help lyric-offset-error">
-              <p id="lyric-offset-help" class="field-help">Positive values show lyrics earlier; negative values show them later.</p>
+              <p id="lyric-offset-help" class="field-help">Applies to all songs. For one song, right-click the overlay → Lyric Sync or use Alt + Scroll.</p>
               <p id="lyric-offset-error" class="field-error" hidden></p>
+            </div>
+
+            <div class="field">
+              <label for="theme-mode">Taskbar theme</label>
+              <select id="theme-mode" name="themeMode" aria-describedby="theme-mode-help">
+                <option value="auto">Auto (match taskbar)</option>
+                <option value="dark">Dark taskbar (light text)</option>
+                <option value="light">Light taskbar (dark text)</option>
+              </select>
+              <p id="theme-mode-help" class="field-help">Adapts text contrast to your Windows taskbar.</p>
+            </div>
+
+            <div class="field">
+              <label for="text-align">Text alignment</label>
+              <select id="text-align" name="textAlign" aria-describedby="text-align-help">
+                <option value="left">Left</option>
+                <option value="center">Center</option>
+                <option value="right">Right</option>
+              </select>
+              <p id="text-align-help" class="field-help">Horizontal alignment of lyric lines inside the overlay.</p>
             </div>
           </div>
         </section>
 
         <section class="settings-section" aria-labelledby="behavior-heading">
           <h2 id="behavior-heading">Behavior</h2>
+          <label class="check-row" for="show-album-art">
+            <input id="show-album-art" name="showAlbumArt" type="checkbox">
+            <span>
+              <strong>Show album art</strong>
+              <span class="field-help">Display the track cover thumbnail next to the lyrics.</span>
+            </span>
+          </label>
           <label class="check-row" for="show-surrounding-lyrics">
             <input id="show-surrounding-lyrics" name="showSurroundingLyrics" type="checkbox">
             <span>
@@ -58,11 +85,39 @@
               <span class="field-help">Display the upcoming lyric line below the active line.</span>
             </span>
           </label>
+          <label class="check-row" for="marquee-long-lyrics">
+            <input id="marquee-long-lyrics" name="marqueeLongLyrics" type="checkbox">
+            <span>
+              <strong>Scroll long lyrics (marquee)</strong>
+              <span class="field-help">Smoothly scroll active lines that exceed the overlay width.</span>
+            </span>
+          </label>
           <label class="check-row" for="wrap-long-lyrics">
             <input id="wrap-long-lyrics" name="wrapLongLyrics" type="checkbox">
             <span>
               <strong>Wrap long lyrics</strong>
-              <span class="field-help">Continue long lines on a second line.</span>
+              <span class="field-help">Continue long lines on a second line (single-line mode).</span>
+            </span>
+          </label>
+          <label class="check-row" for="auto-hide-when-idle">
+            <input id="auto-hide-when-idle" name="autoHideWhenIdle" type="checkbox">
+            <span>
+              <strong>Auto-hide when idle</strong>
+              <span class="field-help">Hide the overlay automatically when no media is playing.</span>
+            </span>
+          </label>
+          <label class="check-row" for="hide-in-fullscreen">
+            <input id="hide-in-fullscreen" name="hideInFullscreen" type="checkbox">
+            <span>
+              <strong>Hide in fullscreen</strong>
+              <span class="field-help">Hide the overlay while watching fullscreen video or playing fullscreen games.</span>
+            </span>
+          </label>
+          <label class="check-row" for="click-through-when-locked">
+            <input id="click-through-when-locked" name="clickThroughWhenLocked" type="checkbox">
+            <span>
+              <strong>Click-through when locked</strong>
+              <span class="field-help">Let mouse clicks pass through to the taskbar when Lock Position is enabled. Use the system tray icon to unlock.</span>
             </span>
           </label>
           <label class="check-row" for="always-on-top">
@@ -81,9 +136,43 @@
           </label>
         </section>
 
+        <section class="settings-section" aria-labelledby="media-sources-heading">
+          <h2 id="media-sources-heading">Media Sources</h2>
+          <div class="field-grid">
+            <div class="field">
+              <label for="preferred-media-apps">Preferred media apps</label>
+              <input id="preferred-media-apps" name="preferredMediaApps" type="text" placeholder="Spotify, AppleMusic" aria-describedby="preferred-apps-help">
+              <p id="preferred-apps-help" class="field-help">Comma-separated app names prioritized when multiple players are active.</p>
+            </div>
+            <div class="field">
+              <label for="ignored-media-apps">Ignored media apps</label>
+              <input id="ignored-media-apps" name="ignoredMediaApps" type="text" placeholder="chrome, msedge" aria-describedby="ignored-apps-help">
+              <p id="ignored-apps-help" class="field-help">Comma-separated app names to ignore completely.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section" aria-labelledby="custom-offsets-heading">
+          <div class="section-header-row">
+            <h2 id="custom-offsets-heading">Custom Song Offsets</h2>
+            <button id="clear-track-offsets-btn" type="button" class="secondary-button" hidden>Clear all</button>
+          </div>
+          <div id="track-offsets-list" class="action-card track-offsets-card">
+            <p class="track-offsets-empty">No custom song offsets saved yet. Use right-click → Lyric Sync or Alt + Scroll on the overlay to adjust a song.</p>
+          </div>
+        </section>
+
         <section class="settings-section" aria-labelledby="maintenance-heading">
           <h2 id="maintenance-heading">Troubleshooting</h2>
           <div class="action-card">
+            <div class="action-item">
+              <div class="action-text">
+                <strong>Switch lyrics version</strong>
+                <span class="field-help">Pick an alternative LRCLIB timing version for the currently playing song.</span>
+              </div>
+              <button id="switch-lyrics-btn" type="button" class="secondary-button">Choose version</button>
+            </div>
+            <div class="action-divider"></div>
             <div class="action-item">
               <div class="action-text">
                 <strong>Reset position</strong>
@@ -218,6 +307,30 @@
       <footer class="modal-footer">
         <button id="dismiss-update-btn" type="button" class="secondary-button">Later</button>
         <button id="download-update-btn" type="button" class="apply-button">Download Update</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog id="lyrics-version-modal" class="changelog-modal" aria-labelledby="lyrics-version-title">
+    <div class="modal-card">
+      <header class="modal-header">
+        <div>
+          <h2 id="lyrics-version-title">Switch Lyrics Version</h2>
+          <p id="lyrics-version-subtitle" class="modal-subtitle">Choose an alternative LRCLIB match for the active track.</p>
+        </div>
+        <button id="close-lyrics-version-btn" type="button" class="modal-icon-button" aria-label="Close">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </header>
+      <div id="lyrics-version-body" class="modal-body" tabindex="0">
+        <p class="version-status-text">Loading versions…</p>
+      </div>
+      <footer class="modal-footer">
+        <button id="reset-lyrics-version-btn" type="button" class="secondary-button" hidden>Reset to Auto</button>
+        <button id="dismiss-lyrics-version-btn" type="button" class="apply-button">Close</button>
       </footer>
     </div>
   </dialog>

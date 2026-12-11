@@ -626,9 +626,34 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const releaseNotes = [
     {
-      version: "0.2.1",
+      version: "0.3.0",
       date: "December 2026",
       tag: "Current",
+      sections: [
+        {
+          title: "What's New",
+          items: [
+            "Per-song lyric sync adjustments via right-click → Lyric Sync, Alt + Scroll on the overlay, and a Custom Song Offsets list in Settings.",
+            "Switch Lyrics Version picker to choose and remember alternative LRCLIB matches for the active song.",
+            "Automatic Windows Light and Dark taskbar theme adaptation, plus manual theme override in Settings.",
+            "Smooth horizontal scrolling (marquee) for long active lyric lines.",
+            "Auto-hide options when no media is playing or while watching fullscreen video and playing fullscreen games.",
+            "Show or hide album art, choose text alignment (Left, Center, or Right), enable click-through when locked, and configure preferred or ignored media apps in Settings.",
+          ],
+        },
+        {
+          title: "Fixes & Improvements",
+          items: [
+            "Fixed vertical clipping on letters with descenders such as g, y, p, q, and j.",
+            "Added automatic support for built-in timing offset tags in LRC lyrics.",
+          ],
+        },
+      ],
+    },
+    {
+      version: "0.2.1",
+      date: "December 2026",
+      tag: null,
       sections: [
         {
           title: "Fixes",

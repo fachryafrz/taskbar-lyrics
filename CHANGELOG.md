@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Per-Song Lyric Sync**: Quickly delay or advance lyrics for an individual song from the right-click or tray **Lyric Sync** menu, by holding **`Alt` + Scroll** over the overlay, or by managing saved entries under **Custom Song Offsets** in Settings.
+- **Switch Lyrics Version**: Pick and remember an alternative synchronized lyrics match from LRCLIB whenever a song's default timing does not match the audio.
+- **Automatic Taskbar Theme Adaptation**: Automatically switches text contrast to match Windows Light or Dark taskbars, with a manual override in Settings.
+- **Marquee Scrolling for Long Lines**: Smoothly scrolls active lyric lines that are wider than the overlay.
+- **Auto-Hide When Idle or Fullscreen**: Automatically hides the overlay during fullscreen videos and games, with an optional setting to hide when no music is playing.
+- **Display & Media Source Controls**: Toggle album artwork visibility, set text alignment (`Left`, `Center`, or `Right`), enable click-through when locked, and configure preferred or ignored media apps in Settings.
+
+### Fixed
+- **Clipped Letter Descenders**: Fixed an issue where lowercase letters extending below the baseline (such as `g`, `y`, `p`, `q`, and `j`) were cut off on the taskbar overlay.
+- **Built-In LRC Timing Offsets**: Lyrics files that include an `[offset:...]` header now stay synchronized automatically.
+
 ## [0.2.1] - 2026-12-10
 
 ### Fixed
